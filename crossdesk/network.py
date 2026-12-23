@@ -74,16 +74,47 @@ class Channel:
         self.close_lock = threading.Lock()
         self.overflow_lock = threading.Lock()
         self.thread = None
+        # Selectable notification: enqueueing input wakes the socket owner
+        # immediately. Timed polling can round 5 ms up to ~15.6 ms on Windows.
+        self.wake_reader, self.wake_writer = socket.socketpair()
+        self.wake_reader.setblocking(False)
+        self.wake_writer.setblocking(False)
 
     def start(self):
-        self.thread = threading.Thread(target=self._run, daemon=True, name="crossdesk-io")
-        self.thread.start()
+        with self.close_lock:
+            if self.closed.is_set():
+                return
+            if self.thread is not None:
+                raise RuntimeError("Channel is already started")
+            self.thread = threading.Thread(target=self._run, daemon=True, name="crossdesk-io")
+            self.thread.start()
+
+    def _wake(self):
+        try:
+            self.wake_writer.send(b"\0")
+        except (BlockingIOError, OSError):
+            # A full signal socket is already readable; a closed one means
+            # teardown won the race. Neither case should block an input hook.
+            pass
+
+    def _close_waker(self):
+        self.wake_reader.close()
+        self.wake_writer.close()
+
+    def _fill_outgoing(self, outgoing):
+        for _ in range(64):
+            try:
+                outgoing.extend(protocol.encode(self.queue.get_nowait()))
+            except queue.Empty:
+                break
 
     def send(self, message):
-        if self.closed.is_set():
-            return False
         try:
-            self.queue.put_nowait(message)
+            with self.close_lock:
+                if self.closed.is_set():
+                    return False
+                self.queue.put_nowait(message)
+            self._wake()
             return True
         except queue.Full:
             # Never discard a key-up or block an OS input hook.
@@ -106,23 +137,33 @@ class Channel:
                 if now - last_received > 3:
                     raise TimeoutError("Peer heartbeat timed out")
                 if not outgoing:
-                    for _ in range(64):
-                        try:
-                            outgoing.extend(protocol.encode(self.queue.get_nowait()))
-                        except queue.Empty:
-                            break
+                    self._fill_outgoing(outgoing)
                     if not outgoing and now - last_sent >= 0.5:
                         outgoing.extend(protocol.encode({"type": "ping"}))
+                timeout = min(0.5, max(0, 3 - (now - last_received)))
+                if not outgoing:
+                    timeout = min(timeout, max(0, 0.5 - (now - last_sent)))
                 readable, writable, _ = select.select(
-                    [self.sock], [self.sock] if outgoing else [], [], 0.005)
-                if writable:
+                    [self.sock, self.wake_reader], [self.sock] if outgoing else [], [],
+                    0 if self.sock.pending() else timeout)
+                notified = self.wake_reader in readable
+                if notified:
+                    try:
+                        self.wake_reader.recv(4096)
+                    except BlockingIOError:
+                        pass
+                    if self.closed.is_set():
+                        break
+                    if not outgoing:
+                        self._fill_outgoing(outgoing)
+                if outgoing and (writable or notified):
                     try:
                         count = self.sock.send(outgoing)
                         del outgoing[:count]
                         last_sent = time.monotonic()
                     except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
                         pass
-                if readable or self.sock.pending():
+                if self.sock in readable or self.sock.pending():
                     try:
                         chunk = self.sock.recv(65536)
                         if not chunk:
@@ -148,7 +189,10 @@ class Channel:
         except Exception:
             self.close("Input processing failed; sharing stopped")
         finally:
-            self.sock.close()
+            try:
+                self.sock.close()
+            finally:
+                self._close_waker()
 
     def close(self, reason="Stopped"):
         with self.close_lock:
@@ -156,7 +200,12 @@ class Channel:
                 return
             self.closed.set()
             if self.thread is None:
-                self.sock.close()
+                try:
+                    self.sock.close()
+                finally:
+                    self._close_waker()
+            else:
+                self._wake()
         try:
             self.on_close(reason)
         finally:
@@ -227,7 +276,10 @@ class Host:
                 self.on_join(side, name)
                 channel.start()
         except (OSError, EOFError, ValueError) as exc:
-            sock.close()
+            if channel is not None:
+                channel.close("Handshake did not complete")
+            else:
+                sock.close()
             if isinstance(exc, ConnectionRejected):
                 self.status("송신 · " + str(exc))
             elif isinstance(exc, ssl.SSLError):

@@ -1,6 +1,7 @@
 """Real Tk + real loopback TLS, with OS input adapters replaced by fakes."""
 
 from pathlib import Path
+import gc
 import tkinter as tk
 
 import pytest
@@ -21,6 +22,9 @@ def tk_master():
     root.withdraw()
     yield root
     root.destroy()
+    # Collect destroyed Tk variables/widgets on their owning thread, rather
+    # than letting a later network worker trigger their cyclic finalizers.
+    gc.collect()
 
 
 @pytest.fixture
