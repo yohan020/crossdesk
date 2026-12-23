@@ -218,7 +218,7 @@ def test_sensitivity_and_scroll_change_live_without_releasing_keys(receiver):
     sink.message({"type": "move", "dx": 5, "dy": 0})
     sink.message({"type": "scroll", "dx": 1, "dy": -2})
     assert output.position_value[0] == 13
-    assert ("scroll", 3.0, -6.0) in output.events
+    assert ("scroll", -3.0, -6.0) in output.events
     assert sink.active and sink.keys == {"a"}
 
 
@@ -248,3 +248,17 @@ def test_invalid_tuning_is_rejected_atomically(receiver, sensitivity, scroll):
     with pytest.raises(ValueError):
         sink.set_tuning(sensitivity, scroll)
     assert sink.sensitivity == 1.0 and sink.scroll_speed == 1.0
+
+
+@pytest.mark.parametrize("source,destination,expected", [
+    ("win32", "darwin", -1), ("darwin", "win32", -1),
+    ("win32", "win32", 1), ("darwin", "darwin", 1)])
+def test_horizontal_wheel_preserves_direction_across_native_conventions(source, destination, expected):
+    output = FakeOutput()
+    sink = ReceiverSink(Screen(0, 0, 1440, 900), output, lambda _: None, lambda _: None,
+                        platform=destination, scroll_speed=2)
+    sink.ready(source)
+    sink.message({"type": "enter", "side": "left", "fraction": .5})
+    sink.message({"type": "scroll", "dx": 1, "dy": 0})
+    sink.message({"type": "scroll", "dx": -1, "dy": 0})
+    assert output.events[-2:] == [("scroll", 2 * expected, 0), ("scroll", -2 * expected, 0)]

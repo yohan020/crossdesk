@@ -258,3 +258,22 @@ def test_hiding_settings_preserves_tls_connection_and_input_delivery(group):
     router.key("a", False)
     eventually(lambda: ("key", "a", False) in output.events)
     assert sink.connected and host.get("right") is original
+
+
+def test_horizontal_wheel_and_side_buttons_cross_tls_and_release_on_disconnect(group):
+    host, router, _, connect = group
+    client, sink, output = connect()
+    eventually(lambda: sink.connected and host.get("right") is not None)
+    router.follow_keyboard = False
+    router.local_move(1919, 540)
+    eventually(lambda: sink.active)
+    router.scroll(.5, 0)
+    router.button("x1", True)
+    router.button("x1", False)
+    router.button("x2", True)
+    eventually(lambda: sink.buttons == {"x2"})
+    assert ("scroll", -.5, 0) in output.events
+    assert ("button", "x1", True) in output.events and ("button", "x1", False) in output.events
+    client.stop()
+    eventually(lambda: not sink.buttons and not router.mouse_remote())
+    assert ("button", "x2", False) in output.events

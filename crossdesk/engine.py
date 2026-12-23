@@ -181,7 +181,11 @@ class ReceiverSink:
                 if self.output.button(name, down):
                     (self.buttons.add if down else self.buttons.discard)(name)
             elif kind == "scroll":
-                self.output.scroll(message["dx"] * self.scroll_speed, message["dy"] * self.scroll_speed)
+                # Win32 positive horizontal wheel delta scrolls right; Quartz
+                # positive horizontal delta scrolls left. Keep native signs on
+                # the wire for compatibility and convert only across platforms.
+                horizontal = -message["dx"] if self.source_platform != self.platform else message["dx"]
+                self.output.scroll(horizontal * self.scroll_speed, message["dy"] * self.scroll_speed)
             elif kind == "key":
                 name = remap(message["key"], self.source_platform, self.platform, self.swap_modifiers)
                 down = message["down"]
