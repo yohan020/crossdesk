@@ -1,0 +1,94 @@
+"""Bounded JSON frames on an authenticated TLS stream. No pickle or eval."""
+
+import json
+import math
+import struct
+
+from .geometry import SIDES
+from .keys import ALL_KEYS
+
+VERSION = 1
+MAX_FRAME = 16_384
+
+
+class ProtocolError(ValueError):
+    pass
+
+
+def _exact(sock, size: int) -> bytes:
+    result = bytearray()
+    while len(result) < size:
+        chunk = sock.recv(size - len(result))
+        if not chunk:
+            raise EOFError("Connection closed")
+        result.extend(chunk)
+    return bytes(result)
+
+
+def receive(sock) -> dict:
+    size, = struct.unpack("!I", _exact(sock, 4))
+    if not 1 <= size <= MAX_FRAME:
+        raise ProtocolError("Invalid frame size")
+    return decode(_exact(sock, size))
+
+
+def decode(payload: bytes) -> dict:
+    try:
+        value = json.loads(payload)
+    except (ValueError, UnicodeError) as exc:
+        raise ProtocolError("Invalid JSON") from exc
+    if not isinstance(value, dict) or not isinstance(value.get("type"), str):
+        raise ProtocolError("Invalid message")
+    return value
+
+
+def send(sock, value: dict):
+    sock.sendall(encode(value))
+
+
+def encode(value: dict) -> bytes:
+    payload = json.dumps(value, ensure_ascii=True, allow_nan=False,
+                         separators=(",", ":")).encode("utf-8")
+    if not 1 <= len(payload) <= MAX_FRAME:
+        raise ProtocolError("Message too large")
+    return struct.pack("!I", len(payload)) + payload
+
+
+def number(value, minimum: float, maximum: float) -> bool:
+    return (type(value) in (int, float) and math.isfinite(value)
+            and minimum <= value <= maximum)
+
+
+def validate(value: dict, allowed: set[str]) -> dict:
+    kind = value.get("type")
+    valid = kind in allowed
+    if kind == "hello":
+        valid &= (value.get("version") == VERSION and value.get("side") in SIDES
+                  and isinstance(value.get("name"), str) and 1 <= len(value["name"]) <= 64
+                  and isinstance(value.get("token"), str) and len(value["token"]) == 43
+                  and value["token"].isascii())
+    elif kind == "welcome":
+        valid &= value.get("version") == VERSION and value.get("platform") in ("win32", "darwin")
+        if "name" in value:
+            valid &= isinstance(value["name"], str) and 1 <= len(value["name"]) <= 64 and value["name"].isprintable()
+    elif kind == "reject":
+        valid &= value.get("reason") in ("pairing_mismatch", "side_in_use", "host_stopping")
+    elif kind in ("enter", "return"):
+        valid &= number(value.get("fraction"), 0, 1)
+        if kind == "enter":
+            valid &= value.get("side") in SIDES
+    elif kind == "move":
+        valid &= number(value.get("dx"), -10000, 10000) and number(value.get("dy"), -10000, 10000)
+    elif kind == "button":
+        valid &= value.get("button") in ("left", "right", "middle", "x1", "x2")
+        valid &= type(value.get("down")) is bool
+    elif kind == "scroll":
+        valid &= number(value.get("dx"), -100, 100) and number(value.get("dy"), -100, 100)
+    elif kind == "key":
+        valid &= isinstance(value.get("key"), str) and value["key"] in ALL_KEYS
+        valid &= type(value.get("down")) is bool
+    elif kind not in {"ping", "pong", "leave"}:
+        valid = False
+    if not valid:
+        raise ProtocolError(f"Unexpected or malformed message: {kind!r}")
+    return value
