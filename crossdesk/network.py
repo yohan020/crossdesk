@@ -74,6 +74,7 @@ class Channel:
         self.close_lock = threading.Lock()
         self.overflow_lock = threading.Lock()
         self.thread = None
+        self.clipboard_enabled = False
         # Selectable notification: enqueueing input wakes the socket owner
         # immediately. Timed polling can round 5 ms up to ~15.6 ms on Windows.
         self.wake_reader, self.wake_writer = socket.socketpair()
@@ -173,11 +174,18 @@ class Channel:
                         pass
                 while len(incoming) >= 4 and not self.closed.is_set():
                     size, = struct.unpack("!I", incoming[:4])
-                    if not 1 <= size <= protocol.MAX_FRAME:
+                    limit = protocol.MAX_FRAME if self.clipboard_enabled else protocol.MAX_INPUT_FRAME
+                    if not 1 <= size <= limit:
                         raise protocol.ProtocolError("Invalid frame size")
                     if len(incoming) < size + 4:
                         break
-                    message = protocol.validate(protocol.decode(incoming[4:size + 4]), self.allowed)
+                    decoded = protocol.decode(incoming[4:size + 4])
+                    if "clipboard_text" in decoded and not self.clipboard_enabled:
+                        raise protocol.ProtocolError("Clipboard sharing was not negotiated")
+                    if size > protocol.MAX_INPUT_FRAME and not (
+                            decoded.get("type") in ("enter", "return") and "clipboard_text" in decoded):
+                        raise protocol.ProtocolError("Oversized input frame")
+                    message = protocol.validate(decoded, self.allowed)
                     del incoming[:size + 4]
                     last_received = time.monotonic()
                     if message["type"] == "ping":
@@ -213,7 +221,8 @@ class Channel:
 
 
 class Host:
-    def __init__(self, directory, token, port, platform, on_join, on_message, on_leave, status):
+    def __init__(self, directory, token, port, platform, on_join, on_message, on_leave, status,
+                 clipboard_enabled=False):
         self.context = server_context(directory)
         self.token, self.port, self.platform = token, port, platform
         self.on_join, self.on_message, self.on_leave, self.status = on_join, on_message, on_leave, status
@@ -222,6 +231,7 @@ class Host:
         self.stopped = threading.Event()
         self.slots = threading.BoundedSemaphore(8)
         self.listener = None
+        self.clipboard_enabled = clipboard_enabled
 
     def start(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -264,6 +274,7 @@ class Host:
             channel = Channel(sock, CLIENT_MESSAGES,
                               lambda msg: self.on_message(side, channel, msg),
                               lambda reason: self._disconnected(side, channel, reason))
+            channel.clipboard_enabled = self.clipboard_enabled and hello.get("clipboard", False)
             with self.lock:
                 if self.stopped.is_set() or side in self.peers:
                     reason = "host_stopping" if self.stopped.is_set() else "side_in_use"
@@ -271,10 +282,13 @@ class Host:
                     raise ConnectionRejected(reason)
                 protocol.send(sock, {"type": "welcome", "version": protocol.VERSION,
                                      "platform": self.platform,
+                                     "clipboard": channel.clipboard_enabled,
                                      "name": socket.gethostname()[:64] or "CrossDesk"})
                 self.peers[side] = channel
                 self.on_join(side, name)
                 channel.start()
+                if self.clipboard_enabled and not channel.clipboard_enabled:
+                    self.status("클립보드 · 텍스트 이동을 사용하려면 양쪽 앱 버전과 텍스트 공유 설정을 확인하세요.")
         except (OSError, EOFError, ValueError) as exc:
             if channel is not None:
                 channel.close("Handshake did not complete")
@@ -314,7 +328,8 @@ class Host:
 
 
 class Client:
-    def __init__(self, address, port, pairing, side, name, on_ready, on_message, on_close, status):
+    def __init__(self, address, port, pairing, side, name, on_ready, on_message, on_close, status,
+                 clipboard_enabled=False):
         self.address, self.port, self.pairing = address, port, pairing
         self.peer_name = address
         self.side, self.name = side, name
@@ -324,6 +339,7 @@ class Client:
         self.channel = None
         self.connecting_socket = None
         self.context = client_context(pairing)
+        self.clipboard_enabled = clipboard_enabled
 
     def start(self):
         threading.Thread(target=self._connect, daemon=True, name="crossdesk-connect").start()
@@ -343,6 +359,7 @@ class Client:
                 stage = "pairing"
                 protocol.send(sock, {"type": "hello", "version": protocol.VERSION,
                                      "token": self.pairing["token"], "side": self.side,
+                                     "clipboard": self.clipboard_enabled,
                                      "name": self.name})
                 welcome = protocol.validate(protocol.receive(sock), {"welcome", "reject"})
                 if welcome["type"] == "reject":
@@ -352,9 +369,12 @@ class Client:
                     sock.close()
                     return
                 channel = Channel(sock, HOST_MESSAGES, self.on_message, self.on_close)
+                channel.clipboard_enabled = self.clipboard_enabled and welcome.get("clipboard", False)
                 self.channel = channel
                 self.on_ready(welcome["platform"])
                 channel.start()
+                if self.clipboard_enabled and not channel.clipboard_enabled:
+                    self.status("클립보드 · 텍스트 이동을 사용하려면 양쪽 앱 버전과 텍스트 공유 설정을 확인하세요.")
                 while not self.stopped.is_set() and not channel.finished.wait(0.25):
                     pass
             except (OSError, EOFError, ValueError) as exc:

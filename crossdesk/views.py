@@ -213,7 +213,13 @@ def build(app):
     workspace.grid(row=1, column=0, sticky="ew", pady=(0, 12 if compact else 16))
     app.workspace = workspace
     workspace.columnconfigure(0, weight=1)
-    label(workspace, "연결 설정", 14, weight="bold").grid(row=0, column=0, sticky="w", padx=24, pady=(18, 10))
+    settings_header = frame(workspace)
+    settings_header.grid(row=0, column=0, sticky="ew", padx=24, pady=(18, 10))
+    label(settings_header, "연결 설정", 14, weight="bold").pack(side="left")
+    app.clipboard_check = SwitchRow(settings_header, text="복사한 텍스트도 함께 이동", variable=app.share_clipboard,
+                                    command=app.save_preferences, font=(body, 12), width=240)
+    app.clipboard_check.label.configure(height=20)
+    app.clipboard_check.pack(side="right")
     app.content = frame(workspace)
     app.content.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 12 if compact else 20))
     app.source_panel = frame(app.content)

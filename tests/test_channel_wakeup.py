@@ -8,6 +8,7 @@ import pytest
 
 from crossdesk import network, protocol
 from crossdesk.network import Channel
+from .helpers import eventually
 
 
 class Stream:
@@ -125,3 +126,28 @@ def test_queue_overflow_before_start_releases_stream_and_signal_sockets(stream):
     assert channel.closed.is_set() and closed
     assert output.fileno() == -1
     assert channel.wake_reader.fileno() == channel.wake_writer.fileno() == -1
+
+
+def test_unnegotiated_peer_cannot_inject_clipboard(stream):
+    channel, peer, _, _ = stream
+    received = []
+    channel.on_message = received.append
+    channel.start()
+    protocol.send(peer, {"type": "enter", "side": "left", "fraction": .5,
+                         "handoff_id": 1, "clipboard_text": "unwanted"})
+    eventually(channel.closed.is_set)
+    assert not received
+
+
+def test_large_frame_requires_valid_clipboard_payload_even_when_negotiated(stream):
+    channel, peer, _, _ = stream
+    channel.clipboard_enabled = True
+    received = []
+    channel.on_message = received.append
+    channel.start()
+    import json
+    import struct
+    payload = json.dumps({"type": "move", "dx": 1, "dy": 0, "padding": "x" * 17000}).encode()
+    peer.sendall(struct.pack("!I", len(payload)) + payload)
+    eventually(channel.closed.is_set)
+    assert not received
