@@ -1,6 +1,9 @@
 """Native API contracts without accessing the user's real clipboard."""
 
 import ctypes
+from contextlib import contextmanager
+import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -149,7 +152,15 @@ def mac_fake():
     clipboard = MacClipboard.__new__(MacClipboard)
     clipboard.api = SimpleNamespace(NSPasteboardTypeString="text", NSPasteboardTypeFileURL="file",
                                     NSPasteboard=SimpleNamespace(generalPasteboard=lambda: board))
-    clipboard.pool = SimpleNamespace(alloc=lambda: SimpleNamespace(init=lambda: SimpleNamespace(drain=lambda: drained.append(True))))
+    @contextmanager
+    def managed_pool():
+        owner = threading.get_ident()
+        try:
+            yield  # No native pool object or manual drain/release is exposed.
+        finally:
+            assert threading.get_ident() == owner
+            drained.append(True)
+    clipboard.autorelease_pool = managed_pool
     return clipboard, board, drained
 
 
@@ -170,7 +181,7 @@ def test_mac_unsupported_copy_leaves_other_clipboard_alone(formats):
     assert drained and not board.cleared
 
 
-def test_mac_failed_write_drains_pool():
+def test_mac_failed_write_exits_managed_pool():
     clipboard, board, drained = mac_fake()
     board.accept = False
     with pytest.raises(ClipboardError):
@@ -199,3 +210,39 @@ def test_mac_advertised_but_unreadable_text_does_not_silently_skip_transfer():
     with pytest.raises(ClipboardError) as error:
         clipboard.read()
     assert error.value.reason == "read" and len(drained) == 1
+
+
+def test_mac_constructor_uses_the_pyobjc_managed_pool(monkeypatch):
+    fake, board, exited = mac_fake()
+    monkeypatch.setitem(sys.modules, "AppKit", fake.api)
+    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(autorelease_pool=fake.autorelease_pool))
+    # Using the previous manual NSAutoreleasePool path must fail this test.
+    monkeypatch.setitem(sys.modules, "Foundation", SimpleNamespace(NSAutoreleasePool=object()))
+    clipboard = MacClipboard(pasteboard=board)
+    clipboard.write("한글 😀")
+    assert clipboard.read() == "한글 😀"
+    assert len(exited) == 2
+
+
+def test_mac_repeated_worker_operations_balance_pool_exit_on_every_path():
+    clipboard, board, exited = mac_fake()
+    errors = []
+    def worker():
+        try:
+            for index in range(500):
+                clipboard.write(f"text {index} 😀")
+                assert clipboard.read() == f"text {index} 😀"
+            clipboard.write("canceled", lambda: False)
+            board.accept = False
+            with pytest.raises(ClipboardError):
+                clipboard.write("rejected")
+            board.value = None
+            with pytest.raises(ClipboardError):
+                clipboard.read()
+        except BaseException as error:
+            errors.append(error)
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(timeout=3)
+    assert not thread.is_alive() and not errors
+    assert len(exited) == 1003

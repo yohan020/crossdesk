@@ -111,16 +111,18 @@ class WindowsClipboard:
 class MacClipboard:
     def __init__(self, pasteboard=None):
         import AppKit
-        from Foundation import NSAutoreleasePool
-        self.api, self.pool = AppKit, NSAutoreleasePool
+        from objc import autorelease_pool
+        # PyObjC owns the pool's lifetime. Manually draining an Objective-C
+        # pool also deallocates it, leaving its Python proxy liable to release
+        # that same native object again when the proxy is collected.
+        self.api, self.autorelease_pool = AppKit, autorelease_pool
         self.pasteboard = pasteboard
 
     def _board(self):
         return getattr(self, "pasteboard", None) or self.api.NSPasteboard.generalPasteboard()
 
     def read(self):
-        pool = self.pool.alloc().init()
-        try:
+        with self.autorelease_pool():
             board = self._board()
             types = board.types() or ()
             if self.api.NSPasteboardTypeFileURL in types or "NSFilenamesPboardType" in types:
@@ -149,14 +151,11 @@ class MacClipboard:
                 # not an image/file copy. It must not disappear silently.
                 raise ClipboardError("read")
             return None
-        finally:
-            pool.drain()
 
     def write(self, text, valid=lambda: True):
         if not valid_clipboard_text(text):
             raise ClipboardError()
-        pool = self.pool.alloc().init()
-        try:
+        with self.autorelease_pool():
             board = self._board()
             if not valid():
                 return
@@ -165,8 +164,6 @@ class MacClipboard:
             board.declareTypes_owner_([self.api.NSPasteboardTypeString], None)
             if not board.setString_forType_(text, self.api.NSPasteboardTypeString):
                 raise ClipboardError("write")
-        finally:
-            pool.drain()
 
 
 def make_clipboard(owner):
