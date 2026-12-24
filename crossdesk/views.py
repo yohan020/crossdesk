@@ -5,10 +5,12 @@ import socket
 import sys
 import tkinter as tk
 import customtkinter as ctk
+from PIL import ImageTk
 
 from . import __version__
 from .input_settings import MIN_MULTIPLIER, MAX_SENSITIVITY, MAX_SCROLL_SPEED
 from .ui_widgets import RecentList, SwitchRow, icon
+from .workspace_artwork import monitor_image, neighbour_image
 
 COLORS = {"background": "#F3F5FA", "panel": "#FFFFFF", "ink": "#20283F",
           "muted": "#818BA3", "line": "#E4E8F2", "accent": "#5263F3",
@@ -45,6 +47,7 @@ def configure_window_size(root, platform_name=None):
 def draw_workspace_map(app):
     canvas, colors = app.layout, COLORS
     canvas.delete("all")
+    app._layout_images = []  # Keep Tk image handles alive until the next redraw.
     width = max(canvas.winfo_width(), 450)
     height = canvas.winfo_height() if canvas.winfo_height() > 1 else 150
     receiver = app.mode.get() == "receiver"
@@ -57,10 +60,10 @@ def draw_workspace_map(app):
             canvas.create_text(width / 2, height / 2, text=text, fill="#8994B4", font=(font, -11))
         return
 
-    def rounded(x1, y1, x2, y2, radius=14, **kwargs):
-        return canvas.create_polygon(x1 + radius, y1, x2 - radius, y1, x2, y1, x2, y1 + radius,
-            x2, y2 - radius, x2, y2, x2 - radius, y2, x1 + radius, y2, x1, y2,
-            x1, y2 - radius, x1, y1 + radius, x1, y1, smooth=True, splinesteps=20, **kwargs)
+    def artwork(picture, x, y, **kwargs):
+        photo = ImageTk.PhotoImage(picture, master=canvas)
+        app._layout_images.append(photo)
+        canvas.create_image(round(x), round(y), image=photo, **kwargs)
 
     cx, cy = width / 2, height / 2
     locations = {"left": (cx - width * .33, cy), "right": (cx + width * .33, cy),
@@ -72,10 +75,7 @@ def draw_workspace_map(app):
                            dash=() if active else (2, 5), capstyle="round")
         half_w, half_h = min(70, width * .13), min(18, height * .105)
         tag = "position-" + side
-        rounded(x - half_w, y - half_h + 2, x + half_w, y + half_h + 2,
-                radius=12, fill="#E1E6F9" if active else "#E7EBF9", outline="", tags=(tag,))
-        rounded(x - half_w, y - half_h, x + half_w, y + half_h, radius=12,
-                fill="white", outline="#C2CCFF" if active else "white", width=1, tags=(tag,))
+        artwork(neighbour_image(round(2 * half_w), round(2 * half_h), active), x, y, tags=(tag,))
         text = ("이 컴퓨터" if active else names[side]) if receiver else app.peer_names.get(side, names[side] + "에 연결")
         canvas.create_text(x, y, text=text[:16], fill=colors["accent"] if active else "#9AA5C2",
                            font=(font, -11, "bold" if active else "normal"), tags=(tag,))
@@ -84,23 +84,16 @@ def draw_workspace_map(app):
             canvas.tag_bind(tag, "<Enter>", lambda event: canvas.configure(cursor="hand2" if not app.running else ""))
             canvas.tag_bind(tag, "<Leave>", lambda event: canvas.configure(cursor=""))
 
-    # Scale the complete monitor in both axes, including its stand and pointer.
-    # Previously only its height shrank, making it look flattened in short maps.
+    # Tk's smoothed polygons still have aliased edges and fractional-stroke
+    # gaps at some sizes. Supersample the complete monitor at its final size;
+    # keep text native and hit targets on the canvas for accessibility/input.
     scale = min(1.0, height / 215)
-    def monitor_points(values):
-        return [(cx if index % 2 == 0 else cy) + value * scale for index, value in enumerate(values)]
-    def monitor_rect(bounds, radius, **kwargs):
-        return rounded(*monitor_points(bounds), radius=radius * scale, **kwargs)
-    monitor_rect((-62, -36, 62, 37), 14, fill="#DEE4FA", outline="")
-    monitor_rect((-57, -37, 57, 33), 11, fill=colors["accent"], outline="", tags=("monitor-frame",))
-    monitor_rect((-52, -32, 52, 28), 7, fill="#F8F9FF", outline="")
-    canvas.create_text(*monitor_points((0, -2)), text="송신 컴퓨터" if receiver else "이 컴퓨터",
+    picture = monitor_image(max(1, round(132 * scale)))
+    actual_scale = picture.width / 132
+    artwork(picture, cx - picture.width / 2, cy - 42 * actual_scale,
+            anchor="nw", tags=("monitor-frame",))
+    canvas.create_text(round(cx), round(cy - 2 * actual_scale), text="송신 컴퓨터" if receiver else "이 컴퓨터",
                        fill="#5565AC", font=(font, -max(8, round(11 * scale)), "bold"))
-    canvas.create_line(*monitor_points((0, 35, 0, 43)), fill="#8997D9", width=max(1, 3 * scale))
-    canvas.create_line(*monitor_points((-17, 44, 17, 44)), fill="#8997D9", width=max(1, 3 * scale), capstyle="round")
-    # A small pointer crossing the monitor is the app's visual signature.
-    canvas.create_polygon(*monitor_points((34, 5, 34, 26, 39, 21, 44, 30, 48, 27, 43, 19, 50, 18)),
-                          fill="#3044C3", outline="white", width=1)
 
 
 def build(app):

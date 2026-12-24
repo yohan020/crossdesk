@@ -351,3 +351,15 @@ def test_clipboard_initialization_failure_does_not_prevent_input(desktop, monkey
     assert app.running and app.clipboard_bridge is None
     router.local_move(1919, 540)
     wait_for(app, lambda: app.sink.active)
+
+
+def test_clipboard_diagnostics_leave_connection_status_intact(desktop):
+    open_app, host, _, _, original = desktop
+    app = open_app()
+    connect(app, host, original)
+    previous = app.status_text.get(), app.status_title.get(), app.status_detail.get()
+    record = "클립보드 · 받은 텍스트 적용 완료"
+    app.post("diagnostic", record)
+    wait_for(app, lambda: any(record in line for line in app.history))
+    assert previous == (app.status_text.get(), app.status_title.get(), app.status_detail.get())
+    assert app.connection_ready

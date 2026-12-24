@@ -409,9 +409,13 @@ class App:
                 self.peer_names[side] = name
                 self._draw_layout()
                 self._show_status(f"{SIDE_LABELS[side]} 연결됨 · {name}")
+                channel = self.host.get(side) if self.host else None
+                self._clipboard_connection_log(bool(channel and channel.clipboard_enabled))
             elif kind == "leave":
                 self.peer_names.pop(value, None)
                 self._draw_layout()
+            elif kind == "diagnostic":
+                self._record_log(value)
             else:
                 self._show_status(value)
         self._drain_job = self.root.after(100, self._drain)
@@ -430,10 +434,24 @@ class App:
             warning = "연결됐지만 최근 기록을 저장할 수 없습니다. 폴더의 쓰기 권한을 확인하세요."
         self._sync_action_labels()
         self._show_status(warning or f"{configuration['name']}에 연결됨 · 화면 경계로 마우스를 이동하세요.")
+        channel = self.client.channel if self.client else None
+        self._clipboard_connection_log(bool(channel and channel.clipboard_enabled))
+
+    def _clipboard_connection_log(self, enabled):
+        self._record_log("클립보드 · 텍스트 공유 연결 준비 완료" if enabled else
+                         "클립보드 · 텍스트 공유 꺼짐: 양쪽 앱의 ‘복사한 텍스트도 함께 이동’을 확인하세요.")
+
+    def _record_log(self, text):
+        self.history.append(f"{time.strftime('%H:%M:%S')}  {text}")
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.insert("end", "\n".join(self.history))
+        self.log.see("end")
+        self.log.configure(state="disabled")
 
     def _show_status(self, text):
         self.status_text.set(text)
-        self.history.append(f"{time.strftime('%H:%M:%S')}  {text}")
+        self._record_log(text)
         tone, title, detail = status_summary(text, self.running, self.mode.get(), len(self.peer_names))
         if self.running and self.mode.get() == "receiver":
             if tone in ("connecting", "error") or "끊겨" in text:
@@ -447,11 +465,6 @@ class App:
         self.state_badge.configure(text="●  " + label, text_color=color,
                                    fg_color="#EAF7F2" if tone == "connected" else COLORS["selected"])
         self.status_heading.configure(text_color=color)
-        self.log.configure(state="normal")
-        self.log.delete("1.0", "end")
-        self.log.insert("end", "\n".join(self.history))
-        self.log.see("end")
-        self.log.configure(state="disabled")
         self._refresh_tray()
 
     def _start_tray(self):
@@ -576,7 +589,8 @@ class App:
             bridge = None
             if self.share_clipboard.get():
                 try:
-                    bridge = ClipboardBridge(make_clipboard(self.root.winfo_id()), status)
+                    bridge = ClipboardBridge(make_clipboard(self.root.winfo_id()), status,
+                                             diagnostic=lambda text: post("diagnostic", text))
                     self.clipboard_bridge = bridge
                 except Exception:
                     status("클립보드 · 텍스트 이동을 시작하지 못했습니다. 입력 공유는 계속 사용할 수 있습니다.")

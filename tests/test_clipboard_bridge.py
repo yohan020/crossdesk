@@ -195,3 +195,20 @@ def test_callbacks_can_send_without_bridge_lock_deadlock(session):
     bridge, _, channel, _ = session
     bridge.receive(channel, handoff(text="new"), lambda _: bridge.send(channel, {"type": "leave"}))
     eventually(lambda: channel.messages == [{"type": "leave"}])
+
+
+def test_diagnostics_distinguish_sent_applied_and_no_text_without_contents(session):
+    bridge, clipboard, channel, statuses = session
+    records = []
+    bridge.diagnostic = records.append
+    clipboard.text = "private clipboard contents"
+    bridge.send(channel, handoff())
+    eventually(lambda: len(records) == 1)
+    bridge.receive(channel, handoff(text="private reply"), lambda _: None)
+    eventually(lambda: len(records) == 2)
+    clipboard.text = None
+    bridge.send(channel, handoff("return"))
+    eventually(lambda: len(records) == 3)
+    assert "전송 완료" in records[0] and "적용 완료" in records[1] and "전송 건너뜀" in records[2]
+    assert not any("private" in record for record in records)
+    assert not statuses

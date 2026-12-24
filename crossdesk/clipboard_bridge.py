@@ -4,11 +4,13 @@ import queue
 import threading
 
 from .protocol import MAX_CLIPBOARD_BYTES, valid_clipboard_text
+from .clipboard import ClipboardError
 
 
 class ClipboardBridge:
-    def __init__(self, clipboard, status, capacity=512):
+    def __init__(self, clipboard, status, capacity=512, diagnostic=None):
         self.clipboard, self.status = clipboard, status
+        self.diagnostic = diagnostic or (lambda _: None)
         self.queue = queue.Queue(maxsize=capacity)
         self.lock = threading.Lock()
         self.stopped = threading.Event()
@@ -82,12 +84,15 @@ class ClipboardBridge:
                             text = self.clipboard.read()
                             if text is not None:
                                 if not valid_clipboard_text(text):
-                                    raise ValueError()
+                                    raise ClipboardError("too_large" if len(text.encode("utf-8", errors="replace")) > MAX_CLIPBOARD_BYTES else "invalid_text")
                                 message["clipboard_text"] = text
-                        except Exception:
-                            warning = "클립보드 · 복사한 텍스트를 읽을 수 없어 이번 전환에서는 건너뛰었습니다. 텍스트는 256 KiB까지 지원합니다."
+                            elif valid():
+                                self.diagnostic("클립보드 · 전송 건너뜀: 복사한 일반 텍스트가 없습니다. 파일·이미지는 전송하지 않습니다.")
+                        except Exception as error:
+                            warning = self._warning(error, "read")
                     if valid():
-                        channel.send(message)
+                        if channel.send(message) and "clipboard_text" in message:
+                            self.diagnostic("클립보드 · 텍스트 전송 완료")
                 else:
                     text = message.pop("clipboard_text", None)
                     if text is not None:
@@ -95,8 +100,10 @@ class ClipboardBridge:
                             if not valid_clipboard_text(text):
                                 raise ValueError()
                             self.clipboard.write(text, valid)
-                        except Exception:
-                            warning = "클립보드 · 받은 텍스트를 적용하지 못했습니다. 다시 복사한 뒤 화면을 이동하세요."
+                            if valid():
+                                self.diagnostic("클립보드 · 받은 텍스트 적용 완료")
+                        except Exception as error:
+                            warning = self._warning(error, "write")
                     if valid():
                         callback(message)
                 if warning and not self.stopped.is_set():
@@ -109,6 +116,16 @@ class ClipboardBridge:
                 with self.lock:
                     self.pending[direction] -= 1
                     self.queued_bytes -= size
+
+    @staticmethod
+    def _warning(error, stage):
+        # Never include native exception strings: they can contain copied data.
+        reason = error.reason if isinstance(error, ClipboardError) else "access"
+        detail = {"busy": "다른 앱이 클립보드를 사용 중입니다. 다시 복사한 뒤 이동하세요.",
+                  "too_large": "텍스트가 256 KiB 제한을 초과했습니다.",
+                  "invalid_text": "지원하지 않는 텍스트 형식입니다."}.get(reason,
+                  "복사한 텍스트를 읽을 수 없습니다. 클립보드 접근 권한과 복사한 앱을 확인하세요." if stage == "read" else "받은 텍스트를 적용하지 못했습니다.")
+        return f"클립보드 · {'읽기' if stage == 'read' else '적용'} 실패 · {detail}"
 
     def stop(self):
         self.stopped.set()

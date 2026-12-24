@@ -103,7 +103,7 @@ def test_windows_busy_retry_is_bounded(monkeypatch):
     monkeypatch.setattr("crossdesk.clipboard.time.sleep", sleeps.append)
     with pytest.raises(ClipboardError):
         WindowsClipboard(1, api, api).read()
-    assert len(sleeps) == 6 and sum(sleeps) <= .061
+    assert len(sleeps) == 6 and sum(sleeps) <= .311
 
 
 def test_windows_canceled_write_does_not_clear():
@@ -125,13 +125,21 @@ class Board:
     def __init__(self):
         self.value, self.formats, self.cleared = "맥 😀\ntext", ["text"], 0
         self.accept = True
+        self.declared = False
     def types(self):
         return self.formats
     def stringForType_(self, format):
         return self.value
-    def clearContents(self):
+    def declareTypes_owner_(self, formats, owner):
+        assert owner is None
         self.cleared += 1
+        self.formats = list(formats)
+        self.declared = True
     def setString_forType_(self, text, format):
+        # Match the documented NSPasteboard contract instead of accepting
+        # any undeclared write (which masked the original publication bug).
+        if not self.declared or format not in self.formats:
+            return False
         self.value = text
         return self.accept
 
@@ -168,3 +176,26 @@ def test_mac_failed_write_drains_pool():
     with pytest.raises(ClipboardError):
         clipboard.write("test")
     assert len(drained) == 1
+
+
+@pytest.mark.parametrize("format", ["NSStringPboardType", "public.utf16-plain-text", "public.utf16-external-plain-text", "public.plain-text"])
+def test_mac_reads_text_published_with_legacy_or_utf16_formats(format):
+    clipboard, board, _ = mac_fake()
+    board.formats = [format]
+    assert clipboard.read() == "맥 😀\ntext"
+
+
+def test_mac_declares_text_before_publishing_and_other_readers_see_it():
+    clipboard, board, _ = mac_fake()
+    board.formats = ["image"]
+    clipboard.write("새로운 텍스트 😀")
+    assert board.formats == ["text"] and board.declared
+    assert clipboard.read() == "새로운 텍스트 😀"
+
+
+def test_mac_advertised_but_unreadable_text_does_not_silently_skip_transfer():
+    clipboard, board, drained = mac_fake()
+    board.value = None
+    with pytest.raises(ClipboardError) as error:
+        clipboard.read()
+    assert error.value.reason == "read" and len(drained) == 1

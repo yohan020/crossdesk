@@ -10,6 +10,10 @@ from .protocol import MAX_CLIPBOARD_BYTES, valid_clipboard_text
 class ClipboardError(Exception):
     """No clipboard contents or native exception text should reach diagnostics."""
 
+    def __init__(self, reason="access"):
+        self.reason = reason if reason in {"access", "busy", "too_large", "invalid_text", "read", "write"} else "access"
+        super().__init__(self.reason)
+
 
 class WindowsClipboard:
     def __init__(self, owner, user=None, kernel=None):
@@ -33,13 +37,13 @@ class WindowsClipboard:
             function.argtypes, function.restype = arguments, result
 
     def _open(self, valid):
-        for _ in range(6):
+        for delay in (.01, .02, .04, .08, .08, .08):
             if not valid():
                 return False
             if self.user.OpenClipboard(self.owner):
                 return True
-            time.sleep(.01)
-        raise ClipboardError()
+            time.sleep(delay)
+        raise ClipboardError("busy")
 
     def read(self):
         if not self._open(lambda: True):
@@ -52,7 +56,7 @@ class WindowsClipboard:
             handle = self.user.GetClipboardData(13)
             size = self.kernel.GlobalSize(handle) if handle else 0
             if not 2 <= size <= 2 * (MAX_CLIPBOARD_BYTES + 1) + 4096:
-                raise ClipboardError()
+                raise ClipboardError("too_large" if size > 2 else "read")
             pointer = self.kernel.GlobalLock(handle)
             if not pointer:
                 raise ClipboardError()
@@ -62,11 +66,14 @@ class WindowsClipboard:
                             if raw[index:index + 2] == b"\0\0"), None)
                 if end is None:
                     raise ClipboardError()
-                text = raw[:end].decode("utf-16-le")
+                try:
+                    text = raw[:end].decode("utf-16-le")
+                except UnicodeError:
+                    raise ClipboardError("invalid_text") from None
             finally:
                 self.kernel.GlobalUnlock(handle)
             if not valid_clipboard_text(text):
-                raise ClipboardError()
+                raise ClipboardError("too_large" if len(text.encode("utf-8")) > MAX_CLIPBOARD_BYTES else "invalid_text")
             return text
         finally:
             self.user.CloseClipboard()
@@ -102,29 +109,46 @@ class WindowsClipboard:
 
 
 class MacClipboard:
-    def __init__(self):
+    def __init__(self, pasteboard=None):
         import AppKit
         from Foundation import NSAutoreleasePool
         self.api, self.pool = AppKit, NSAutoreleasePool
+        self.pasteboard = pasteboard
+
+    def _board(self):
+        return getattr(self, "pasteboard", None) or self.api.NSPasteboard.generalPasteboard()
 
     def read(self):
         pool = self.pool.alloc().init()
         try:
-            board = self.api.NSPasteboard.generalPasteboard()
+            board = self._board()
             types = board.types() or ()
             if self.api.NSPasteboardTypeFileURL in types or "NSFilenamesPboardType" in types:
                 return None
-            if self.api.NSPasteboardTypeString not in types:
-                return None
-            value = board.stringForType_(self.api.NSPasteboardTypeString)
-            if value is None:
-                return None
-            if len(value) > MAX_CLIPBOARD_BYTES:
-                raise ClipboardError()
-            text = str(value)
-            if not valid_clipboard_text(text):
-                raise ClipboardError()
-            return text
+            # Older Cocoa apps may publish NSStringPboardType, and other apps
+            # publish a UTF-16 UTI. Do not require one exact UTF-8 identifier.
+            candidates = (self.api.NSPasteboardTypeString,
+                          getattr(self.api, "NSStringPboardType", "NSStringPboardType"),
+                          "public.utf16-external-plain-text", "public.utf16-plain-text", "public.plain-text")
+            offered_text = False
+            for format in candidates:
+                if format not in types:
+                    continue
+                offered_text = True
+                value = board.stringForType_(format)
+                if value is None:
+                    continue
+                if len(value) > MAX_CLIPBOARD_BYTES:
+                    raise ClipboardError("too_large")
+                text = str(value)
+                if not valid_clipboard_text(text):
+                    raise ClipboardError("invalid_text")
+                return text
+            if offered_text:
+                # A promised text value that cannot be read is a failure,
+                # not an image/file copy. It must not disappear silently.
+                raise ClipboardError("read")
+            return None
         finally:
             pool.drain()
 
@@ -133,12 +157,14 @@ class MacClipboard:
             raise ClipboardError()
         pool = self.pool.alloc().init()
         try:
-            board = self.api.NSPasteboard.generalPasteboard()
+            board = self._board()
             if not valid():
                 return
-            board.clearContents()
+            # setString:forType: requires a declared type. Clearing alone is
+            # not the publication contract and may leave the copy unreadable.
+            board.declareTypes_owner_([self.api.NSPasteboardTypeString], None)
             if not board.setString_forType_(text, self.api.NSPasteboardTypeString):
-                raise ClipboardError()
+                raise ClipboardError("write")
         finally:
             pool.drain()
 
