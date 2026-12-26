@@ -25,6 +25,7 @@ from .profiles import ProfileStore, valid_address, write_json
 from .security import export_pairing, identity, load_pairing
 from .tray import create_tray
 from .views import COLORS, build, draw_workspace_map
+from .update_ui import UpdateUI
 
 SIDE_LABELS = {"left": "왼쪽", "right": "오른쪽", "top": "위쪽", "bottom": "아래쪽"}
 DEFAULT_PORT = 24890
@@ -78,6 +79,7 @@ class App:
             self._fill_profile(selected)
         self.addresses, self.log_visible = [], False
         self._build()
+        self.updates = UpdateUI(self, auto_check=enable_tray and allow_autoconnect)
         try:
             icon_warning = apply_app_icon(self.root)
             if icon_warning:
@@ -105,6 +107,9 @@ class App:
 
     def _build(self):
         build(self)
+
+    def check_updates(self):
+        self.updates.check()
 
     def _load_settings(self):
         try:
@@ -706,6 +711,8 @@ class App:
         if self.closing:
             return
         self.closing = True
+        if hasattr(self, "updates"):
+            self.updates.close()
         for name in ("_drain_job", "_watch_job", "_auto_job", "_tuning_job"):
             job = getattr(self, name, None)
             if job:
@@ -728,13 +735,25 @@ class App:
 
 
 def main():
+    from .update_core import redirect_if_needed
+    redirect_if_needed()  # Also support the installed 'crossdesk' GUI entry point.
     parser = argparse.ArgumentParser(description="CrossDesk: Windows/macOS LAN input sharing")
     parser.add_argument("--data-dir", type=Path, default=Path.cwd() / ".crossdesk")
     parser.add_argument("--smoke-test", action="store_true", help="Open and close idle UI without input hooks or auto-connect")
+    parser.add_argument("--no-update-redirect", action="store_true", help="Run this source tree instead of a downloaded runtime")
+    parser.add_argument("--update-health", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--resume-sharing", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     prepare_platform()
     root = tk.Tk()
     app = App(root, args.data_dir, enable_tray=not args.smoke_test, allow_autoconnect=not args.smoke_test)
+    if args.update_health:
+        health = args.update_health.resolve()
+        jobs = args.data_dir.resolve() / "updates" / "jobs"
+        if health.parent.parent == jobs and health.name == "health.json":
+            root.after(300, lambda: write_json(health, {"version": __version__}))
+    if args.resume_sharing and not args.smoke_test:
+        root.after(800, app.start)
     if args.smoke_test:
         root.update()
         print(f"CrossDesk {__version__}: idle UI OK; screen={primary_screen()}")

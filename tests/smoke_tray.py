@@ -16,7 +16,7 @@ def main():
     prepare_platform()
     with TemporaryDirectory() as temporary:
         root = tk.Tk()
-        app = App(root, Path(temporary))
+        app = App(root, Path(temporary), allow_autoconnect=False)
         tray = app.tray
         try:
             root.update()
@@ -31,7 +31,7 @@ def main():
                         if app.log_visible != expanded:
                             app.toggle_log()
                         root.update()
-                        widgets = [app.start_button, app.stop_button, app.hide_button, app.log_button, app.clipboard_check]
+                        widgets = [app.start_button, app.stop_button, app.hide_button, app.log_button, app.clipboard_check, app.update_button]
                         widgets += [app.local_address_entry, app.source_port_entry] if mode == "source" else [app.address_entry, app.port_entry, app.browse_button, app.sensitivity_slider, app.scroll_speed_slider, app.reset_tuning_button]
                         if expanded:
                             widgets.extend([app.log, app.log_frame])

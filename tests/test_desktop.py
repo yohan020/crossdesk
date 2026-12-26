@@ -363,3 +363,87 @@ def test_clipboard_diagnostics_leave_connection_status_intact(desktop):
     wait_for(app, lambda: any(record in line for line in app.history))
     assert previous == (app.status_text.get(), app.status_title.get(), app.status_detail.get())
     assert app.connection_ready
+
+
+def test_update_check_shows_release_without_installing(desktop, monkeypatch):
+    import crossdesk.update_ui as update_ui
+    from crossdesk.update_core import Release
+    app = desktop[0]()
+    release = Release("99.0.0", 12, 10, "a" * 64, "Test release notes")
+    monkeypatch.setattr(update_ui, "ReleaseClient", lambda: type("Client", (), {"latest": lambda _: release})())
+    app.check_updates()
+    wait_for(app, lambda: not app.updates.busy)
+    assert app.updates.release == release
+    assert "99.0.0" in app.updates.heading.cget("text")
+    assert app.updates.install_button.cget("state") == "normal"
+    assert app.updates.install_job is None and not app.running
+
+
+def test_update_network_failure_does_not_interrupt_connected_input(desktop, monkeypatch):
+    import crossdesk.update_ui as update_ui
+    from crossdesk.update_core import UpdateError
+    open_app, host, _, _, original = desktop
+    app = open_app()
+    connect(app, host, original)
+    def fail(_):
+        raise UpdateError("업데이트 서버 연결 실패")
+    monkeypatch.setattr(update_ui, "ReleaseClient", lambda: type("Client", (), {"latest": fail})())
+    app.check_updates()
+    wait_for(app, lambda: not app.updates.busy)
+    assert app.connection_ready and app.running and app.capture.alive()
+    assert "연결 실패" in app.updates.heading.cget("text")
+
+
+def test_update_download_validates_then_hands_off_without_real_install(desktop, monkeypatch, tmp_path):
+    import shutil
+    import crossdesk.update_ui as update_ui
+    from crossdesk.update_core import Release
+    from .test_updates import make_runtime, zip_runtime
+    app = desktop[0]()
+    release = Release("99.0.0", 12, 10, "a" * 64, "Test release notes")
+    archive = zip_runtime(make_runtime(tmp_path / "bundle", "99.0.0"), tmp_path / "update.zip")
+    client = type("Client", (), {"latest": lambda _: release,
+        "download": lambda _, value, target, cancel: shutil.copyfile(archive, target)})()
+    monkeypatch.setattr(update_ui, "ReleaseClient", lambda: client)
+    monkeypatch.setattr(update_ui, "dependency_profile", lambda _: (">=3.11", []))
+    handoffs = []
+    monkeypatch.setattr(app.updates, "begin_install", lambda *args: handoffs.append(args))
+    app.check_updates()
+    wait_for(app, lambda: not app.updates.busy)
+    assert not handoffs
+    app.updates.install_button.invoke()
+    wait_for(app, lambda: bool(handoffs))
+    job, version = handoffs[0]
+    assert version == "99.0.0" and (job / "runtime/crossdesk/app.py").exists()
+    assert not (app.directory / "updates/active.json").exists()
+
+
+def test_failed_helper_with_stale_ready_marker_keeps_original_app_open(desktop, tmp_path):
+    from types import SimpleNamespace
+    app = desktop[0]()
+    manager = app.updates
+    manager.show()
+    job = tmp_path / "failed-helper"
+    job.mkdir()
+    (job / "ready.json").write_text('{}')
+    write_json(job / "result.json", {"ok": False, "message": "업데이트를 중단했습니다."})
+    manager.install_job, manager.busy = job, True
+    manager.helper = SimpleNamespace(poll=lambda: 1)
+    wait_for(app, lambda: manager.install_job is None)
+    assert not app.closing and not manager.busy
+    assert "중단" in manager.heading.cget("text")
+
+
+def test_helper_start_timeout_cancels_job_and_keeps_original_app_open(desktop, tmp_path):
+    from types import SimpleNamespace
+    app = desktop[0]()
+    manager = app.updates
+    manager.show()
+    job = tmp_path / "slow-helper"
+    job.mkdir()
+    terminated = []
+    manager.install_job, manager.install_deadline, manager.busy = job, 0, True
+    manager.helper = SimpleNamespace(poll=lambda: None, terminate=lambda: terminated.append(True))
+    wait_for(app, lambda: manager.install_job is None)
+    assert not app.closing and not manager.busy and terminated == [True]
+    assert (job / "cancel").exists()
