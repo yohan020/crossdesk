@@ -228,6 +228,8 @@ class ReceiverSink:
             self.buttons.clear()
             if hasattr(self.output, "reset_scroll"):
                 self.output.reset_scroll()
+            if hasattr(self.output, "reset_clicks"):
+                self.output.reset_clicks()
 
     def disconnected(self, reason):
         with self.lock:

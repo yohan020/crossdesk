@@ -190,11 +190,13 @@ def test_mac_receiver_capture_never_constructs_pynput_keyboard(monkeypatch):
 
 
 def test_mac_output_never_constructs_pynput_keyboard_controller(monkeypatch):
+    import crossdesk.quartz_mouse as mouse_module
     q = QuartzDouble()
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setitem(sys.modules, "Quartz", q)
     monkeypatch.setitem(sys.modules, "pynput", SimpleNamespace(
         mouse=SimpleNamespace(Controller=lambda: object())))
+    monkeypatch.setattr(mouse_module, "QuartzMouseOutput", lambda: object())
     output = NativeOutput()
     assert isinstance(output.keyboard, QuartzKeyboardOutput)
     assert output.key("a", True)

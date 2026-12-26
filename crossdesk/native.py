@@ -52,19 +52,24 @@ def check_permissions():
 class NativeOutput:
     def __init__(self):
         self.platform = sys.platform
-        from pynput import mouse
-        self.mouse_module, self.mouse = mouse, mouse.Controller()
         if sys.platform == "darwin":
             from .quartz_keyboard import QuartzKeyboardOutput
+            from .quartz_mouse import QuartzMouseOutput
+            self.mouse = QuartzMouseOutput()
             self.keyboard = QuartzKeyboardOutput()
         else:
+            from pynput import mouse
+            self.mouse_module, self.mouse = mouse, mouse.Controller()
             from pynput import keyboard
             self.keyboard_module, self.keyboard = keyboard, keyboard.Controller()
         self.scroll_x = self.scroll_y = 0.0
         self.navigation_pressed = set()
 
     def position(self, point):
-        self.mouse.position = point
+        if self.platform == "darwin":
+            self.mouse.position(point)
+        else:
+            self.mouse.position = point
 
     def key(self, name, down):
         if sys.platform == "darwin":
@@ -87,11 +92,14 @@ class NativeOutput:
             # macOS pynput only exposes left/right/middle. Use native browser
             # navigation instead of silently discarding the two side buttons.
             if down and name not in self.navigation_pressed:
+                self.reset_clicks()
                 self.keyboard.navigate(name)
                 self.navigation_pressed.add(name)
             elif not down:
                 self.navigation_pressed.discard(name)
             return True
+        if self.platform == "darwin":
+            return self.mouse.button(name, down)
         value = getattr(self.mouse_module.Button, name, None)
         if value is None:
             return False
@@ -126,6 +134,10 @@ class NativeOutput:
 
     def reset_scroll(self):
         self.scroll_x = self.scroll_y = 0.0
+
+    def reset_clicks(self):
+        if self.platform == "darwin" and getattr(self, "mouse", None) is not None:
+            self.mouse.reset_clicks()
 
 
 class NativeCapture:
