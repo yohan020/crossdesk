@@ -10,7 +10,7 @@ from .input_settings import MAX_SENSITIVITY, MAX_SCROLL_SPEED, valid_multiplier
 
 
 class SourceRouter:
-    def __init__(self, screen, output, status, follow_keyboard=True, clock=time.monotonic):
+    def __init__(self, screen, output, status, follow_keyboard=True, clock=time.monotonic, emit=None):
         self.screen, self.output, self.status = screen, output, status
         self.follow_keyboard, self.clock = follow_keyboard, clock
         self.host = None
@@ -20,6 +20,8 @@ class SourceRouter:
         self.cooldown = 0.0
         self.lock = threading.RLock()
         self.stopped = False
+        self.emit = emit or (lambda channel, message: channel.send(message))
+        self.handoff_id = 0
 
     def mouse_remote(self):
         return self.active is not None
@@ -38,16 +40,20 @@ class SourceRouter:
                 return
             fraction = self.screen.fraction(side, x, y)
             self.active, self.channel = side, channel
+            self.handoff_id = self.handoff_id % (2**53 - 1) + 1
             # Native relative input remains available at the screen boundary.
             # Suppress the transition event and leave the visible cursor parked.
-            if not channel.send({"type": "enter", "side": OPPOSITE[side], "fraction": fraction}):
+            message = {"type": "enter", "side": OPPOSITE[side], "fraction": fraction}
+            if getattr(channel, "clipboard_enabled", False):
+                message["handoff_id"] = self.handoff_id
+            if not self.emit(channel, message):
                 self.return_local()
             else:
                 self.status(f"{side} 컴퓨터 제어 중 · Ctrl+Alt+Esc로 복귀")
 
     def _send(self, message):
         channel = self.channel
-        if channel and not channel.send(message):
+        if channel and not self.emit(channel, message):
             self.return_local()
 
     def delta(self, dx, dy):
@@ -84,8 +90,14 @@ class SourceRouter:
 
     def message(self, side, channel, message):
         with self.lock:
-            if side == self.active and channel is self.channel and message["type"] == "return":
+            if self.owns(side, channel, message) and message["type"] == "return":
                 self.return_local(message["fraction"])
+
+    def owns(self, side, channel, message=None):
+        with self.lock:
+            return (not self.stopped and side == self.active and channel is self.channel
+                    and (not getattr(channel, "clipboard_enabled", False) or message is None
+                         or message.get("handoff_id") == self.handoff_id))
 
     def disconnected(self, side, reason):
         with self.lock:
@@ -99,7 +111,7 @@ class SourceRouter:
             self.active, self.channel = None, None
             self.cooldown = self.clock() + 0.4
             if channel:
-                channel.send({"type": "leave"})
+                self.emit(channel, {"type": "leave"})
             if side and fraction is not None:
                 try:
                     self.output.position(self.screen.entry(side, fraction, inset=12))
@@ -127,6 +139,7 @@ class ReceiverSink:
         self.connected = False
         self.stopped = False
         self.entry_side = "left"
+        self.handoff_id = None
         self.x, self.y = screen.entry("left", 0.5)
         self.keys, self.buttons = set(), set()
         self.lock = threading.RLock()
@@ -154,6 +167,7 @@ class ReceiverSink:
             if kind == "enter":
                 self.release()
                 self.active, self.entry_side = True, message["side"]
+                self.handoff_id = message.get("handoff_id")
                 self.x, self.y = self.screen.entry(self.entry_side, message["fraction"])
                 self.output.position((self.x, self.y))
                 self.status("이 컴퓨터에 입력 수신 중")
@@ -168,8 +182,12 @@ class ReceiverSink:
                 x, y = self.x + message["dx"] * self.sensitivity, self.y + message["dy"] * self.sensitivity
                 if self.screen.outside(self.entry_side, x, y) and not self.keys and not self.buttons:
                     fraction = self.screen.fraction(self.entry_side, x, y)
+                    handoff_id = self.handoff_id
                     self.release()
-                    self.send({"type": "return", "fraction": fraction})
+                    message = {"type": "return", "fraction": fraction}
+                    if handoff_id is not None:
+                        message["handoff_id"] = handoff_id
+                    self.send(message)
                     return
                 # Preserve subpixel movement; only round when writing to the OS.
                 # Clamp the float accumulator too, so reversing at an edge is immediate.
@@ -181,7 +199,11 @@ class ReceiverSink:
                 if self.output.button(name, down):
                     (self.buttons.add if down else self.buttons.discard)(name)
             elif kind == "scroll":
-                self.output.scroll(message["dx"] * self.scroll_speed, message["dy"] * self.scroll_speed)
+                # Win32 positive horizontal wheel delta scrolls right; Quartz
+                # positive horizontal delta scrolls left. Keep native signs on
+                # the wire for compatibility and convert only across platforms.
+                horizontal = -message["dx"] if self.source_platform != self.platform else message["dx"]
+                self.output.scroll(horizontal * self.scroll_speed, message["dy"] * self.scroll_speed)
             elif kind == "key":
                 name = remap(message["key"], self.source_platform, self.platform, self.swap_modifiers)
                 down = message["down"]
@@ -191,6 +213,7 @@ class ReceiverSink:
     def release(self):
         with self.lock:
             self.active = False
+            self.handoff_id = None
             for name in list(self.keys):
                 try:
                     self.output.key(name, False)
@@ -205,6 +228,8 @@ class ReceiverSink:
             self.buttons.clear()
             if hasattr(self.output, "reset_scroll"):
                 self.output.reset_scroll()
+            if hasattr(self.output, "reset_clicks"):
+                self.output.reset_clicks()
 
     def disconnected(self, reason):
         with self.lock:

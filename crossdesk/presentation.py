@@ -4,6 +4,8 @@ import re
 
 
 def status_summary(text, running, mode, peer_count=0):
+    if text.startswith("클립보드 ·"):
+        return "warning", "텍스트 이동 확인", text.split("·", 1)[1].strip()
     if text.startswith("연결됐지만"):
         return "warning", "연결됨 · 기록 저장 확인", text
     match = re.search(r"\[([A-Z_]+)\]", text)

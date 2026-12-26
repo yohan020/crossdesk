@@ -14,6 +14,8 @@ from tkinter import filedialog
 from . import __version__
 from .addresses import local_addresses
 from .branding import apply_app_icon
+from .clipboard import make_clipboard
+from .clipboard_bridge import ClipboardBridge
 from .engine import ReceiverSink, SourceRouter
 from .input_settings import MAX_SENSITIVITY, MAX_SCROLL_SPEED, normalise_multiplier
 from .native import NativeCapture, NativeOutput, check_permissions, prepare_platform, primary_screen
@@ -23,6 +25,7 @@ from .profiles import ProfileStore, valid_address, write_json
 from .security import export_pairing, identity, load_pairing
 from .tray import create_tray
 from .views import COLORS, build, draw_workspace_map
+from .update_ui import UpdateUI
 
 SIDE_LABELS = {"left": "왼쪽", "right": "오른쪽", "top": "위쪽", "bottom": "아래쪽"}
 DEFAULT_PORT = 24890
@@ -34,6 +37,7 @@ class App:
         self.events, self.commands = queue.Queue(maxsize=200), queue.SimpleQueue()
         self.history = deque(maxlen=80)
         self.host = self.client = self.capture = self.router = self.sink = None
+        self.clipboard_bridge = None
         self.running = self.closing = self.connection_ready = False
         self.tray = None
         self.generation = 0
@@ -56,6 +60,7 @@ class App:
         self.profile_name = tk.StringVar(value=self.settings.get("name", ""))
         self.local_address = tk.StringVar()
         self.follow = tk.BooleanVar(value=bool(self.settings.get("follow", True)))
+        self.share_clipboard = tk.BooleanVar(value=self.settings.get("share_clipboard", True) is True)
         self.swap = tk.BooleanVar(value=bool(self.settings.get("swap", True)))
         self.sensitivity = tk.DoubleVar(value=normalise_multiplier(self.settings.get("sensitivity", 1.0), MAX_SENSITIVITY))
         self.scroll_speed = tk.DoubleVar(value=normalise_multiplier(self.settings.get("scroll_speed", 1.0), MAX_SCROLL_SPEED))
@@ -74,6 +79,7 @@ class App:
             self._fill_profile(selected)
         self.addresses, self.log_visible = [], False
         self._build()
+        self.updates = UpdateUI(self, auto_check=enable_tray and allow_autoconnect)
         try:
             icon_warning = apply_app_icon(self.root)
             if icon_warning:
@@ -102,6 +108,9 @@ class App:
     def _build(self):
         build(self)
 
+    def check_updates(self):
+        self.updates.check()
+
     def _load_settings(self):
         try:
             path = self.directory / "settings.json"
@@ -124,6 +133,7 @@ class App:
         value = {"schema_version": 2, "mode": self.mode.get(), "address": self.address.get().strip(),
                  "port": port, "source_port": source_port, "side": self._side(), "name": self.profile_name.get().strip(),
                  "pairing_path": self.pairing_path.get(), "follow": self.follow.get(),
+                 "share_clipboard": self.share_clipboard.get(),
                  "swap": self.swap.get(), "auto_connect": self.auto_connect.get(),
                  "sensitivity": self.sensitivity.get(), "scroll_speed": self.scroll_speed.get(),
                  "last_profile_id": self.selected_profile_id}
@@ -404,9 +414,13 @@ class App:
                 self.peer_names[side] = name
                 self._draw_layout()
                 self._show_status(f"{SIDE_LABELS[side]} 연결됨 · {name}")
+                channel = self.host.get(side) if self.host else None
+                self._clipboard_connection_log(bool(channel and channel.clipboard_enabled))
             elif kind == "leave":
                 self.peer_names.pop(value, None)
                 self._draw_layout()
+            elif kind == "diagnostic":
+                self._record_log(value)
             else:
                 self._show_status(value)
         self._drain_job = self.root.after(100, self._drain)
@@ -425,10 +439,24 @@ class App:
             warning = "연결됐지만 최근 기록을 저장할 수 없습니다. 폴더의 쓰기 권한을 확인하세요."
         self._sync_action_labels()
         self._show_status(warning or f"{configuration['name']}에 연결됨 · 화면 경계로 마우스를 이동하세요.")
+        channel = self.client.channel if self.client else None
+        self._clipboard_connection_log(bool(channel and channel.clipboard_enabled))
+
+    def _clipboard_connection_log(self, enabled):
+        self._record_log("클립보드 · 텍스트 공유 연결 준비 완료" if enabled else
+                         "클립보드 · 텍스트 공유 꺼짐: 양쪽 앱의 ‘복사한 텍스트도 함께 이동’을 확인하세요.")
+
+    def _record_log(self, text):
+        self.history.append(f"{time.strftime('%H:%M:%S')}  {text}")
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.insert("end", "\n".join(self.history))
+        self.log.see("end")
+        self.log.configure(state="disabled")
 
     def _show_status(self, text):
         self.status_text.set(text)
-        self.history.append(f"{time.strftime('%H:%M:%S')}  {text}")
+        self._record_log(text)
         tone, title, detail = status_summary(text, self.running, self.mode.get(), len(self.peer_names))
         if self.running and self.mode.get() == "receiver":
             if tone in ("connecting", "error") or "끊겨" in text:
@@ -442,11 +470,6 @@ class App:
         self.state_badge.configure(text="●  " + label, text_color=color,
                                    fg_color="#EAF7F2" if tone == "connected" else COLORS["selected"])
         self.status_heading.configure(text_color=color)
-        self.log.configure(state="normal")
-        self.log.delete("1.0", "end")
-        self.log.insert("end", "\n".join(self.history))
-        self.log.see("end")
-        self.log.configure(state="disabled")
         self._refresh_tray()
 
     def _start_tray(self):
@@ -529,7 +552,7 @@ class App:
         state = "disabled" if running else "normal"
         for widget in (self.start_button, self.export_button, self.address_entry, self.port_entry,
                        self.source_port_entry, self.name_entry, self.browse_button, self.follow_check,
-                       self.swap_check, *self.role_buttons, *self.direction_buttons):
+                       self.swap_check, self.clipboard_check, *self.role_buttons, *self.direction_buttons):
             widget.configure(state=state)
         self.pair_entry.configure(state="disabled" if running else "readonly")
         self.stop_button.configure(state="normal" if running else "disabled")
@@ -568,16 +591,34 @@ class App:
             generation = self.generation
             post = lambda kind, value: self._post_for(generation, kind, value)
             status = lambda text: post("status", text)
+            bridge = None
+            if self.share_clipboard.get():
+                try:
+                    bridge = ClipboardBridge(make_clipboard(self.root.winfo_id()), status,
+                                             diagnostic=lambda text: post("diagnostic", text))
+                    self.clipboard_bridge = bridge
+                except Exception:
+                    status("클립보드 · 텍스트 이동을 시작하지 못했습니다. 입력 공유는 계속 사용할 수 있습니다.")
             self.connection_ready = False
             if self.mode.get() == "source":
                 own = identity(self.directory)
                 self.router = SourceRouter(screen, output, status, self.follow.get())
                 r = self.router
+                if bridge:
+                    r.emit = lambda ch, msg: bridge.send(ch, msg, guard=(
+                        lambda: r.owns(r.active, ch, msg)) if msg["type"] == "enter" else lambda: not r.stopped)
+                def receive_source(side, channel, message):
+                    if bridge:
+                        bridge.receive(channel, message, lambda msg: r.message(side, channel, msg),
+                                       guard=lambda: r.owns(side, channel, message))
+                    else:
+                        r.message(side, channel, message)
                 def left(side, reason):
                     r.disconnected(side, reason)
                     post("leave", side)
                 self.host = Host(self.directory, own["token"], port, sys.platform,
-                                 lambda side, name: post("join", (side, name)), r.message, left, status)
+                                 lambda side, name: post("join", (side, name)), receive_source, left, status,
+                                 clipboard_enabled=bridge is not None)
                 r.host = self.host
                 self.capture = NativeCapture(r.local_move, r.delta, r.button, r.scroll, r.key,
                                              r.mouse_remote, r.keyboard_remote)
@@ -589,15 +630,31 @@ class App:
                                  "port": port, "side": self._side(), "swap": self.swap.get(),
                                  "sensitivity": self.sensitivity.get(), "scroll_speed": self.scroll_speed.get(),
                                  "pairing_path": self.pairing_path.get()}
-                self.sink = ReceiverSink(screen, output, lambda msg: holder["client"].send(msg), status, self.swap.get(),
+                def send_receiver(message):
+                    client = holder["client"]
+                    channel = client.channel
+                    if bridge:
+                        return bridge.send(channel, message, guard=lambda: (
+                            not sink.stopped and sink.connected and client.channel is channel))
+                    return client.send(message)
+                self.sink = ReceiverSink(screen, output, send_receiver, status, self.swap.get(),
                                          sensitivity=self.sensitivity.get(), scroll_speed=self.scroll_speed.get())
                 sink = self.sink
+                def receive_receiver(message):
+                    client = holder["client"]
+                    channel = client.channel
+                    if bridge:
+                        bridge.receive(channel, message, sink.message, guard=lambda: (
+                            not sink.stopped and sink.connected and client.channel is channel))
+                    else:
+                        sink.message(message)
                 def ready(platform):
                     sink.ready(platform)
                     name = configuration["name"] or holder["client"].peer_name
                     post("connected", ({**configuration, "name": name}, pairing))
                 self.client = Client(configuration["address"], port, pairing, configuration["side"],
-                                     socket.gethostname()[:64], ready, sink.message, sink.disconnected, status)
+                                     socket.gethostname()[:64], ready, receive_receiver, sink.disconnected, status,
+                                     clipboard_enabled=bridge is not None)
                 holder["client"] = self.client
                 self.capture = NativeCapture(lambda *_: None, lambda *_: None, lambda *_: None,
                                              lambda *_: None, self._receiver_key, lambda: False,
@@ -621,6 +678,9 @@ class App:
             self.router.stop()
         if self.sink:
             self.sink.stop()
+        if self.clipboard_bridge:
+            self.clipboard_bridge.stop()
+            self.clipboard_bridge = None
         if self.capture:
             self.capture.stop()
         if self.host:
@@ -651,6 +711,8 @@ class App:
         if self.closing:
             return
         self.closing = True
+        if hasattr(self, "updates"):
+            self.updates.close()
         for name in ("_drain_job", "_watch_job", "_auto_job", "_tuning_job"):
             job = getattr(self, name, None)
             if job:
@@ -673,13 +735,25 @@ class App:
 
 
 def main():
+    from .update_core import redirect_if_needed
+    redirect_if_needed()  # Also support the installed 'crossdesk' GUI entry point.
     parser = argparse.ArgumentParser(description="CrossDesk: Windows/macOS LAN input sharing")
     parser.add_argument("--data-dir", type=Path, default=Path.cwd() / ".crossdesk")
     parser.add_argument("--smoke-test", action="store_true", help="Open and close idle UI without input hooks or auto-connect")
+    parser.add_argument("--no-update-redirect", action="store_true", help="Run this source tree instead of a downloaded runtime")
+    parser.add_argument("--update-health", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--resume-sharing", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     prepare_platform()
     root = tk.Tk()
     app = App(root, args.data_dir, enable_tray=not args.smoke_test, allow_autoconnect=not args.smoke_test)
+    if args.update_health:
+        health = args.update_health.resolve()
+        jobs = args.data_dir.resolve() / "updates" / "jobs"
+        if health.parent.parent == jobs and health.name == "health.json":
+            root.after(300, lambda: write_json(health, {"version": __version__}))
+    if args.resume_sharing and not args.smoke_test:
+        root.after(800, app.start)
     if args.smoke_test:
         root.update()
         print(f"CrossDesk {__version__}: idle UI OK; screen={primary_screen()}")

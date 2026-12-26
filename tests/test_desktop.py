@@ -1,6 +1,8 @@
 """Real Tk + real loopback TLS, with OS input adapters replaced by fakes."""
 
 from pathlib import Path
+import gc
+import socket
 import tkinter as tk
 
 import pytest
@@ -13,6 +15,7 @@ from crossdesk.network import Host
 from crossdesk.profiles import ProfileStore, write_json
 from crossdesk.security import export_pairing, identity
 from .helpers import FakeOutput, eventually
+from .test_clipboard_bridge import MemoryClipboard
 
 
 @pytest.fixture(scope="module")
@@ -21,6 +24,9 @@ def tk_master():
     root.withdraw()
     yield root
     root.destroy()
+    # Collect destroyed Tk variables/widgets on their owning thread, rather
+    # than letting a later network worker trigger their cyclic finalizers.
+    gc.collect()
 
 
 @pytest.fixture
@@ -38,6 +44,7 @@ def desktop(tmp_path, monkeypatch, tk_master):
     monkeypatch.setattr(app_module, "NativeOutput", FakeOutput)
     monkeypatch.setattr(app_module, "check_permissions", lambda: None)
     monkeypatch.setattr(app_module, "primary_screen", lambda: Screen(0, 0, 1440, 900))
+    monkeypatch.setattr(app_module, "make_clipboard", lambda _: MemoryClipboard())
     own = identity(tmp_path / "source")
     router = SourceRouter(Screen(0, 0, 1920, 1080), FakeOutput(), lambda _: None)
     host = Host(tmp_path / "source", own["token"], 0, "win32", lambda *_: None,
@@ -248,3 +255,195 @@ def test_switching_recent_profile_flushes_pending_tuning_to_the_old_profile(desk
     saved = ProfileStore(directory)
     assert saved.get(second["id"])["sensitivity"] == 0.8
     assert saved.get(second["id"])["scroll_speed"] == 4.0
+
+
+@pytest.mark.parametrize("source_enabled,receiver_enabled", [(True, True), (True, False), (False, True), (False, False)])
+def test_clipboard_handoff_both_directions_over_real_tls(desktop, monkeypatch, source_enabled, receiver_enabled):
+    open_app, _, _, directory, _ = desktop
+    clipboards = []
+    def factory(_):
+        clipboard = MemoryClipboard()
+        clipboards.append(clipboard)
+        return clipboard
+    monkeypatch.setattr(app_module, "make_clipboard", factory)
+    source, receiver = open_app(), open_app()
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    source.source_port.set(str(port))
+    source.share_clipboard.set(source_enabled)
+    source.start()
+    assert source.running
+    pairing = directory / "clipboard-test.pairing.json"
+    export_pairing(pairing, identity(directory))
+    receiver.new_connection()
+    receiver.share_clipboard.set(receiver_enabled)
+    connect(receiver, source.host, pairing)
+    channel = source.host.get("right")
+    assert channel.clipboard_enabled is (source_enabled and receiver_enabled)
+    assert receiver.client.channel.clipboard_enabled is channel.clipboard_enabled
+    assert receiver.clipboard_check.switch.cget("state") == "disabled"
+    if source_enabled and receiver_enabled:
+        source_clipboard, receiver_clipboard = clipboards
+        source_clipboard.text = "윈도우 → 맥\n" + "😀" * 8192  # Larger than the old 16KiB input limit.
+        source.router.follow_keyboard = False  # Clipboard is independent of keyboard following.
+        source.router.local_move(1439, 450)
+        wait_for(receiver, lambda: receiver.sink.active)
+        assert receiver_clipboard.text == source_clipboard.text
+        assert receiver_clipboard.writes == [source_clipboard.text]
+        receiver_clipboard.text = "맥 → 윈도우\n복사 😀"
+        source.router.delta(-10, 0)
+        wait_for(receiver, lambda: source.router.active is None)
+        assert source_clipboard.text == "맥 → 윈도우\n복사 😀"
+        # A paired peer cannot overwrite the clipboard without active ownership.
+        writes = len(source_clipboard.writes)
+        receiver.client.send({"type": "return", "fraction": .5, "handoff_id": 1,
+                              "clipboard_text": "unsolicited"})
+        marker = {"type": "return", "fraction": .5, "handoff_id": 999}
+        received = []
+        original = source.host.on_message
+        def traced(side, channel, message):
+            original(side, channel, message)
+            received.append(message)
+        source.host.on_message = traced
+        receiver.client.send(marker)
+        wait_for(receiver, lambda: marker in received)
+        assert len(source_clipboard.writes) == writes
+        assert not any("복사 😀" in line for line in source.history)
+    else:
+        source.router.local_move(1439, 450)
+        wait_for(receiver, lambda: receiver.sink.active)
+        assert all(clipboard.reads == 0 and not clipboard.writes for clipboard in clipboards)
+    source.stop()
+    receiver.stop()
+    assert source.clipboard_bridge is None and receiver.clipboard_bridge is None
+
+
+def test_clipboard_preference_is_global_saved_and_restored(desktop):
+    open_app, _, _, _, _ = desktop
+    first = open_app()
+    assert first.share_clipboard.get() is True
+    first.share_clipboard.set(False)
+    first.save_preferences()
+    first.new_connection()
+    assert first.share_clipboard.get() is False
+    first.close()
+    second = open_app()
+    assert second.share_clipboard.get() is False
+
+
+def test_clipboard_warning_preserves_connected_ui(desktop):
+    open_app, host, _, _, original = desktop
+    app = open_app()
+    connect(app, host, original)
+    app._show_status("클립보드 · 받은 텍스트를 적용하지 못했습니다.")
+    assert app.connection_ready
+    assert app.status_title.get() == "텍스트 이동 확인"
+
+
+def test_clipboard_initialization_failure_does_not_prevent_input(desktop, monkeypatch):
+    open_app, host, router, _, original = desktop
+    def unavailable(_):
+        raise RuntimeError("native clipboard unavailable")
+    monkeypatch.setattr(app_module, "make_clipboard", unavailable)
+    app = open_app()
+    connect(app, host, original)
+    assert app.running and app.clipboard_bridge is None
+    router.local_move(1919, 540)
+    wait_for(app, lambda: app.sink.active)
+
+
+def test_clipboard_diagnostics_leave_connection_status_intact(desktop):
+    open_app, host, _, _, original = desktop
+    app = open_app()
+    connect(app, host, original)
+    previous = app.status_text.get(), app.status_title.get(), app.status_detail.get()
+    record = "클립보드 · 받은 텍스트 적용 완료"
+    app.post("diagnostic", record)
+    wait_for(app, lambda: any(record in line for line in app.history))
+    assert previous == (app.status_text.get(), app.status_title.get(), app.status_detail.get())
+    assert app.connection_ready
+
+
+def test_update_check_shows_release_without_installing(desktop, monkeypatch):
+    import crossdesk.update_ui as update_ui
+    from crossdesk.update_core import Release
+    app = desktop[0]()
+    release = Release("99.0.0", 12, 10, "a" * 64, "Test release notes")
+    monkeypatch.setattr(update_ui, "ReleaseClient", lambda: type("Client", (), {"latest": lambda _: release})())
+    app.check_updates()
+    wait_for(app, lambda: not app.updates.busy)
+    assert app.updates.release == release
+    assert "99.0.0" in app.updates.heading.cget("text")
+    assert app.updates.install_button.cget("state") == "normal"
+    assert app.updates.install_job is None and not app.running
+
+
+def test_update_network_failure_does_not_interrupt_connected_input(desktop, monkeypatch):
+    import crossdesk.update_ui as update_ui
+    from crossdesk.update_core import UpdateError
+    open_app, host, _, _, original = desktop
+    app = open_app()
+    connect(app, host, original)
+    def fail(_):
+        raise UpdateError("업데이트 서버 연결 실패")
+    monkeypatch.setattr(update_ui, "ReleaseClient", lambda: type("Client", (), {"latest": fail})())
+    app.check_updates()
+    wait_for(app, lambda: not app.updates.busy)
+    assert app.connection_ready and app.running and app.capture.alive()
+    assert "연결 실패" in app.updates.heading.cget("text")
+
+
+def test_update_download_validates_then_hands_off_without_real_install(desktop, monkeypatch, tmp_path):
+    import shutil
+    import crossdesk.update_ui as update_ui
+    from crossdesk.update_core import Release
+    from .test_updates import make_runtime, zip_runtime
+    app = desktop[0]()
+    release = Release("99.0.0", 12, 10, "a" * 64, "Test release notes")
+    archive = zip_runtime(make_runtime(tmp_path / "bundle", "99.0.0"), tmp_path / "update.zip")
+    client = type("Client", (), {"latest": lambda _: release,
+        "download": lambda _, value, target, cancel: shutil.copyfile(archive, target)})()
+    monkeypatch.setattr(update_ui, "ReleaseClient", lambda: client)
+    monkeypatch.setattr(update_ui, "dependency_profile", lambda _: (">=3.11", []))
+    handoffs = []
+    monkeypatch.setattr(app.updates, "begin_install", lambda *args: handoffs.append(args))
+    app.check_updates()
+    wait_for(app, lambda: not app.updates.busy)
+    assert not handoffs
+    app.updates.install_button.invoke()
+    wait_for(app, lambda: bool(handoffs))
+    job, version = handoffs[0]
+    assert version == "99.0.0" and (job / "runtime/crossdesk/app.py").exists()
+    assert not (app.directory / "updates/active.json").exists()
+
+
+def test_failed_helper_with_stale_ready_marker_keeps_original_app_open(desktop, tmp_path):
+    from types import SimpleNamespace
+    app = desktop[0]()
+    manager = app.updates
+    manager.show()
+    job = tmp_path / "failed-helper"
+    job.mkdir()
+    (job / "ready.json").write_text('{}')
+    write_json(job / "result.json", {"ok": False, "message": "업데이트를 중단했습니다."})
+    manager.install_job, manager.busy = job, True
+    manager.helper = SimpleNamespace(poll=lambda: 1)
+    wait_for(app, lambda: manager.install_job is None)
+    assert not app.closing and not manager.busy
+    assert "중단" in manager.heading.cget("text")
+
+
+def test_helper_start_timeout_cancels_job_and_keeps_original_app_open(desktop, tmp_path):
+    from types import SimpleNamespace
+    app = desktop[0]()
+    manager = app.updates
+    manager.show()
+    job = tmp_path / "slow-helper"
+    job.mkdir()
+    terminated = []
+    manager.install_job, manager.install_deadline, manager.busy = job, 0, True
+    manager.helper = SimpleNamespace(poll=lambda: None, terminate=lambda: terminated.append(True))
+    wait_for(app, lambda: manager.install_job is None)
+    assert not app.closing and not manager.busy and terminated == [True]
+    assert (job / "cancel").exists()
