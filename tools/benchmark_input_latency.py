@@ -81,7 +81,7 @@ def run(rate, count, clipboard=False, diagnostics=False):
                 started[index + 1] = time.perf_counter()
                 message = {"type": "move", "dx": index + 1, "dy": 0}
                 if channel.motion_timing:
-                    message["motion_time"] = time.monotonic()
+                    message["motion_time"] = time.perf_counter()
                 if not send(message):
                     raise RuntimeError("Input channel closed")
             if not done.wait(5):

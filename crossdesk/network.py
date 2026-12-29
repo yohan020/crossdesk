@@ -65,6 +65,10 @@ def connection_error(error, stage):
 class Channel:
     def __init__(self, sock, allowed, on_message, on_close, diagnostics=None):
         self.sock = sock
+        try:
+            self.peer_address = sock.getpeername()[0]
+        except (AttributeError, OSError):
+            self.peer_address = None
         self.allowed = allowed
         self.on_message = on_message
         self.on_close = on_close
@@ -115,7 +119,7 @@ class Channel:
             if self.diagnostics:
                 message, queued = item
                 if message["type"] == "move":
-                    self.diagnostics.sample("send_queue", time.monotonic() - queued)
+                    self.diagnostics.sample("send_queue", time.perf_counter() - queued)
             else:
                 message = item
             moves |= message["type"] == "move"
@@ -127,7 +131,7 @@ class Channel:
             with self.close_lock:
                 if self.closed.is_set():
                     return False
-                now = time.monotonic()
+                now = time.perf_counter()
                 self.queue.put_nowait((message, now) if self.diagnostics else message)
                 if self.diagnostics and message["type"] == "move" and "motion_time" in message:
                     self.diagnostics.sample("prequeue", now - message["motion_time"])
@@ -157,11 +161,12 @@ class Channel:
                     raise TimeoutError("Peer heartbeat timed out")
                 if not outgoing:
                     if self._fill_outgoing(outgoing):
-                        flush_started = time.monotonic()
+                        flush_started = time.perf_counter()
                     if (self.motion_timing and now - last_probe >= .5
-                            and (self.probe_sent is None or now - self.probe_sent > 3)):
-                        self.probe_sent = last_probe = now
-                        outgoing.extend(protocol.encode({"type": "ping", "probe": now}))
+                            and (self.probe_sent is None or now - last_probe > 3)):
+                        last_probe = now
+                        self.probe_sent = time.perf_counter()
+                        outgoing.extend(protocol.encode({"type": "ping", "probe": self.probe_sent}))
                     if not outgoing and now - last_sent >= 0.5:
                         outgoing.extend(protocol.encode({"type": "ping"}))
                 timeout = min(0.5, max(0, 3 - (now - last_received)))
@@ -180,7 +185,7 @@ class Channel:
                         break
                     if not outgoing:
                         if self._fill_outgoing(outgoing):
-                            flush_started = time.monotonic()
+                            flush_started = time.perf_counter()
                 if outgoing and (writable or notified):
                     try:
                         count = self.sock.send(outgoing)
@@ -188,7 +193,7 @@ class Channel:
                         last_sent = time.monotonic()
                         if not outgoing and flush_started is not None:
                             if self.diagnostics:
-                                self.diagnostics.sample("flush", last_sent - flush_started)
+                                self.diagnostics.sample("flush", time.perf_counter() - flush_started)
                             flush_started = None
                     except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
                         pass
@@ -224,18 +229,18 @@ class Channel:
                     elif message["type"] == "pong":
                         if (self.diagnostics and self.probe_sent is not None
                                 and message.get("probe") == self.probe_sent):
-                            self.diagnostics.sample("rtt", time.monotonic() - self.probe_sent)
+                            self.diagnostics.sample("rtt", time.perf_counter() - self.probe_sent)
                             self.probe_sent = None
                     elif message["type"] != "pong":
                         if self.diagnostics:
                             if message["type"] in ("enter", "leave", "return"):
                                 self.diagnostics.boundary()
                             elif message["type"] == "move":
-                                now = time.monotonic()
-                                self.diagnostics.received(now, message.get("motion_time")
+                                received = time.perf_counter()
+                                self.diagnostics.received(received, message.get("motion_time")
                                                           if self.motion_timing else None)
                                 # Local-only timestamp, always overwrite peer-supplied data.
-                                message["_motion_received"] = now
+                                message["_motion_received"] = received
                         self.on_message(message)
         except (OSError, EOFError, ValueError):
             self.close("Connection lost or invalid message")

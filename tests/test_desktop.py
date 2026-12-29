@@ -471,3 +471,57 @@ def test_motion_diagnostics_reach_copyable_log_with_old_source(desktop, monkeypa
     assert copied and copied[0].startswith("CrossDesk ")
     assert "커서 적용 호출" in copied[0] and "수신 적용 대기" in copied[0]
     assert "motion_time" not in copied[0] and "dx" not in copied[0]
+
+
+def test_ping_dialog_uses_connected_peer_and_keeps_sharing(desktop, monkeypatch):
+    from crossdesk.ping_test import PingResult
+    import crossdesk.ping_ui as ping_module
+    app = desktop[0]()
+    connect(app, desktop[1], desktop[4])
+    channel = app.client.channel
+    assert channel.peer_address == "127.0.0.1"
+    app.ping_ui.show()
+    called = []
+    def probe(address, cancel, progress):
+        called.append(address)
+        progress(1, 4.25)
+        return PingResult(1, (4.25,))
+    monkeypatch.setattr(ping_module, "run_test", probe)
+    app.ping_ui.start()
+    wait_for(app, lambda: "평균 4.2ms" in app.ping_ui.output.get("1.0", "end"))
+    assert called == ["127.0.0.1"]
+    assert app.running and app.client.channel is channel and not channel.closed.is_set()
+    assert any("핑 테스트" in line for line in app.history)
+    copied = []
+    monkeypatch.setattr(app.root, "clipboard_clear", lambda: None)
+    monkeypatch.setattr(app.root, "clipboard_append", copied.append)
+    app.ping_ui.copy()
+    assert "4.25ms" in copied[0]
+    app.ping_ui.hide()
+    assert app.ping_ui.cancel.is_set()
+
+
+def test_ping_dialog_without_connected_peer_disables_start(desktop):
+    app = desktop[0]()
+    app.ping_ui.show()
+    assert not app.ping_ui.peers
+    assert app.ping_ui.start_button.cget("state") == "disabled"
+
+
+def test_app_close_cancels_and_joins_ping_worker(desktop, monkeypatch):
+    from crossdesk.ping_test import PingResult
+    import crossdesk.ping_ui as ping_module
+    import threading
+    app = desktop[0]()
+    connect(app, desktop[1], desktop[4])
+    started = threading.Event()
+    def waiting_probe(address, cancel, progress):
+        started.set()
+        cancel.wait(2)
+        return PingResult(0, (), True)
+    monkeypatch.setattr(ping_module, "run_test", waiting_probe)
+    app.ping_ui.show()
+    app.ping_ui.start()
+    assert started.wait(1)
+    app.close()
+    assert app.ping_ui.cancel.is_set() and not app.ping_ui.thread.is_alive()

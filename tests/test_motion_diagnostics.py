@@ -57,7 +57,7 @@ def test_invalid_wire_timing_rejected(value):
 def test_delayed_sender_queue_is_measured_without_changing_input(stream):
     channel, peer, _, _ = stream
     diag = channel.diagnostics = MotionDiagnostics("송신")
-    message = {"type": "move", "dx": 4, "dy": -3, "motion_time": time.monotonic() - .04}
+    message = {"type": "move", "dx": 4, "dy": -3, "motion_time": time.perf_counter() - .04}
     assert channel.send(message)
     time.sleep(.03)
     channel.start()
@@ -98,3 +98,48 @@ def test_receive_processing_gaps_also_include_slow_callbacks(stream):
     eventually(lambda: bool(channel.diagnostics.samples.get("gap_growth")))
     assert channel.diagnostics.samples["receive_gap"][0] >= 25
     assert channel.diagnostics.samples["gap_growth"][0] >= 17
+
+
+def test_transport_timing_never_subtracts_different_clock_origins(stream, monkeypatch):
+    channel, peer, _, _ = stream
+    read_perf = time.perf_counter
+    # Python 3.11/Windows monotonic and perf_counter have different epochs
+    # and resolutions. A large offset makes accidental mixing unambiguous.
+    monkeypatch.setattr(time, "perf_counter", lambda: read_perf() + 100_000_000)
+    diag = channel.diagnostics = MotionDiagnostics("송신")
+    channel.motion_timing = True
+    received = []
+    channel.on_message = received.append
+    message = {"type": "move", "dx": 1, "dy": 0, "motion_time": time.perf_counter() - .04}
+    assert channel.send(message)
+    time.sleep(.03)
+    channel.start()
+    assert protocol.receive(peer) == message
+    eventually(lambda: bool(diag.samples.get("flush")))
+    assert 35 <= diag.samples["prequeue"][0] < 500
+    assert 25 <= diag.samples["send_queue"][0] < 500
+    assert 0 <= diag.samples["flush"][0] < 500
+    probe = channel.probe_sent = time.perf_counter() - .02
+    protocol.send(peer, {"type": "pong", "probe": probe})
+    eventually(lambda: bool(diag.samples.get("rtt")))
+    assert 15 <= diag.samples["rtt"][0] < 500
+    protocol.send(peer, {"type": "move", "dx": 1, "dy": 0})
+    eventually(lambda: bool(received))
+    assert abs(time.perf_counter() - received[0]["_motion_received"]) < .5
+
+
+def test_source_capture_timestamp_uses_high_resolution_clock(monkeypatch):
+    from crossdesk.engine import SourceRouter
+    from crossdesk.geometry import Screen
+    from .helpers import FakeChannel, FakeHost, FakeOutput
+    read_perf = time.perf_counter
+    monkeypatch.setattr(time, "perf_counter", lambda: read_perf() + 100_000_000)
+    channel = FakeChannel()
+    channel.motion_timing = True
+    diag = MotionDiagnostics("송신")
+    router = SourceRouter(Screen(0, 0, 1920, 1080), FakeOutput(), lambda _: None, diagnostics=diag)
+    router.host = FakeHost({"right": channel})
+    router.local_move(1919, 540)
+    router.delta(5, 0)
+    assert abs(channel.messages[-1]["motion_time"] - time.perf_counter()) < .1
+    assert 0 <= diag.samples["capture_lock"][0] < 100

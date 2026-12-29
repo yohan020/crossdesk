@@ -16,7 +16,7 @@ class MotionDiagnostics:
         "rtt": "통신 왕복(처리 포함)",
     }
 
-    def __init__(self, role, clock=time.monotonic):
+    def __init__(self, role, clock=time.perf_counter):
         self.role, self.clock = role, clock
         self.lock = threading.Lock()
         self.samples = {}

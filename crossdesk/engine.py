@@ -61,12 +61,12 @@ class SourceRouter:
             self.return_local()
 
     def delta(self, dx, dy):
-        captured = time.monotonic()
+        captured = time.perf_counter()
         with self.lock:
             if self.active and (dx or dy):
                 if self.diagnostics:
                     self.diagnostics.gap("capture_gap", captured)
-                    self.diagnostics.sample("capture_lock", time.monotonic() - captured)
+                    self.diagnostics.sample("capture_lock", time.perf_counter() - captured)
                 # A large device jump cannot generate an invalid protocol frame.
                 message = {"type": "move", "dx": max(-10000, min(10000, dx)),
                            "dy": max(-10000, min(10000, dy))}

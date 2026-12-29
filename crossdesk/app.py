@@ -19,6 +19,7 @@ from .clipboard_bridge import ClipboardBridge
 from .engine import ReceiverSink, SourceRouter
 from .input_settings import MAX_SENSITIVITY, MAX_SCROLL_SPEED, normalise_multiplier
 from .motion_diagnostics import MotionDiagnostics
+from .ping_ui import PingUI
 from .native import NativeCapture, NativeOutput, check_permissions, prepare_platform, primary_screen
 from .network import Client, Host
 from .presentation import status_summary
@@ -81,6 +82,7 @@ class App:
             self._fill_profile(selected)
         self.addresses, self.log_visible = [], False
         self._build()
+        self.ping_ui = PingUI(self)
         self.updates = UpdateUI(self, auto_check=enable_tray and allow_autoconnect)
         try:
             icon_warning = apply_app_icon(self.root)
@@ -600,6 +602,8 @@ class App:
             diagnostics = MotionDiagnostics("송신" if self.mode.get() == "source" else "수신")
             self.motion_diagnostics = diagnostics
             post("diagnostic", "성능 진단 시작 · 5초 간격 요약 · 키/좌표/복사한 내용은 기록하지 않습니다.")
+            timing = time.get_clock_info("perf_counter")
+            post("diagnostic", f"성능 시계 · {timing.implementation} · 해상도 {timing.resolution * 1000:.6f}ms")
             bridge = None
             if self.share_clipboard.get():
                 try:
@@ -652,12 +656,12 @@ class App:
                 def apply_receiver(message):
                     if message["type"] != "move":
                         return sink.message(message)
-                    started = time.monotonic()
+                    started = time.perf_counter()
                     diagnostics.sample("apply_queue", started - message["_motion_received"])
                     try:
                         return sink.message(message)
                     finally:
-                        diagnostics.sample("apply", time.monotonic() - started)
+                        diagnostics.sample("apply", time.perf_counter() - started)
                 def receive_receiver(message):
                     client = holder["client"]
                     channel = client.channel
@@ -692,6 +696,8 @@ class App:
             self._update_pairing_display()
 
     def stop(self):
+        if hasattr(self, "ping_ui"):
+            self.ping_ui.cancel.set()
         if self.motion_diagnostics:
             summary = self.motion_diagnostics.report(force=True)
             if summary:
@@ -740,6 +746,8 @@ class App:
         self.closing = True
         if hasattr(self, "updates"):
             self.updates.close()
+        if hasattr(self, "ping_ui"):
+            self.ping_ui.close()
         for name in ("_drain_job", "_watch_job", "_auto_job", "_tuning_job"):
             job = getattr(self, name, None)
             if job:

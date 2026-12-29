@@ -354,6 +354,7 @@ def build(app):
     button(footer, "종료", app.close, ghost=True, width=48, height=28).pack(side="right", padx=6)
     app.update_button = button(footer, "업데이트", app.check_updates, ghost=True, width=90, height=28)
     app.update_button.pack(side="right")
+    button(footer, "핑 테스트", lambda: app.ping_ui.show(), ghost=True, width=80, height=28).pack(side="right")
     app.log_frame = frame(main, c["panel"], 16)
     app.log_frame.grid(row=5, column=0, sticky="ew", pady=(10, 0))
     app.log_frame.columnconfigure(0, weight=1)
