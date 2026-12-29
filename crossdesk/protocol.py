@@ -74,6 +74,12 @@ def valid_clipboard_text(text):
 def validate(value: dict, allowed: set[str]) -> dict:
     kind = value.get("type")
     valid = kind in allowed
+    if "motion_timing" in value:
+        valid &= kind in ("hello", "welcome") and type(value["motion_timing"]) is bool
+    if "motion_time" in value:
+        valid &= kind == "move" and number(value["motion_time"], 0, 10**15)
+    if "probe" in value:
+        valid &= kind in ("ping", "pong") and number(value["probe"], 0, 10**15)
     if "clipboard_text" in value:
         valid &= kind in ("enter", "return") and valid_clipboard_text(value["clipboard_text"])
         valid &= type(value.get("handoff_id")) is int

@@ -277,3 +277,39 @@ def test_horizontal_wheel_and_side_buttons_cross_tls_and_release_on_disconnect(g
     client.stop()
     eventually(lambda: not sink.buttons and not router.mouse_remote())
     assert ("button", "x2", False) in output.events
+
+
+@pytest.mark.parametrize("receiver_timing", [True, False])
+def test_motion_diagnostics_negotiation_and_input_over_actual_tls(group, receiver_timing):
+    from crossdesk.motion_diagnostics import MotionDiagnostics
+    host, router, pairing, _ = group
+    source_diag = host.diagnostics = router.diagnostics = MotionDiagnostics("송신")
+    remote_diag = MotionDiagnostics("수신") if receiver_timing else None
+    received, holder = [], {}
+    output = FakeOutput()
+    sink = ReceiverSink(Screen(0, 0, 1440, 900), output,
+                        lambda msg: holder["client"].send(msg), lambda _: None)
+    def receive(message):
+        received.append(message)
+        sink.message(message)
+    client = Client("127.0.0.1", host.port, pairing, "right", "Timing test",
+                    sink.ready, receive, sink.disconnected, lambda _: None, diagnostics=remote_diag)
+    holder["client"] = client
+    try:
+        client.start()
+        eventually(lambda: sink.connected and host.get("right") is not None)
+        assert client.channel.motion_timing is receiver_timing
+        assert host.get("right").motion_timing is receiver_timing
+        router.local_move(1919, 540)
+        eventually(lambda: sink.active)
+        router.delta(5, 0)
+        eventually(lambda: output.position_value == (8, 450))
+        move = next(msg for msg in received if msg["type"] == "move")
+        assert ("motion_time" in move) is receiver_timing
+        assert ("_motion_received" in move) is receiver_timing
+        assert source_diag.samples["send_queue"]
+        if receiver_timing:
+            eventually(lambda: bool(source_diag.samples.get("rtt"))
+                       and bool(remote_diag.samples.get("rtt")))
+    finally:
+        client.stop()

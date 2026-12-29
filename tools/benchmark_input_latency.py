@@ -15,6 +15,7 @@ import time
 from crossdesk.network import Client, Host
 from crossdesk.clipboard_bridge import ClipboardBridge
 from crossdesk.security import identity
+from crossdesk.motion_diagnostics import MotionDiagnostics
 
 
 def summary(values):
@@ -24,12 +25,14 @@ def summary(values):
             "max": round(max(values), 3)}
 
 
-def run(rate, count, clipboard=False):
+def run(rate, count, clipboard=False, diagnostics=False):
     with TemporaryDirectory() as temporary:
         directory = Path(temporary)
         pairing = identity(directory)
         ready, done, entered = threading.Event(), threading.Event(), threading.Event()
         started, arrived, delays = {}, [], []
+        source_diag = MotionDiagnostics("송신") if diagnostics else None
+        receiver_diag = MotionDiagnostics("수신") if diagnostics else None
         class BenchmarkClipboard:
             # Never inspect or modify the system clipboard during a benchmark.
             def read(self):
@@ -48,7 +51,8 @@ def run(rate, count, clipboard=False):
                 if len(delays) == count:
                     done.set()
         host = Host(directory, pairing["token"], 0, "win32", lambda *_: None,
-                    lambda *_: None, lambda *_: None, lambda _: None, clipboard_enabled=clipboard)
+                    lambda *_: None, lambda *_: None, lambda _: None, clipboard_enabled=clipboard,
+                    diagnostics=source_diag)
         host.start()
         def deliver(message):
             if receiver_bridge:
@@ -56,7 +60,8 @@ def run(rate, count, clipboard=False):
             else:
                 receive(message)
         client = Client("127.0.0.1", host.port, pairing, "right", "Latency benchmark",
-                        lambda _: ready.set(), deliver, lambda _: None, lambda _: None, clipboard_enabled=clipboard)
+                        lambda _: ready.set(), deliver, lambda _: None, lambda _: None, clipboard_enabled=clipboard,
+                        diagnostics=receiver_diag)
         try:
             client.start()
             if not ready.wait(5):
@@ -74,7 +79,10 @@ def run(rate, count, clipboard=False):
                 if wait > 0:
                     time.sleep(wait)
                 started[index + 1] = time.perf_counter()
-                if not send({"type": "move", "dx": index + 1, "dy": 0}):
+                message = {"type": "move", "dx": index + 1, "dy": 0}
+                if channel.motion_timing:
+                    message["motion_time"] = time.monotonic()
+                if not send(message):
                     raise RuntimeError("Input channel closed")
             if not done.wait(5):
                 raise RuntimeError(f"Only {len(delays)}/{count} messages arrived")
@@ -85,6 +93,7 @@ def run(rate, count, clipboard=False):
             span = max(1 / rate, arrived[-1] - arrived[0])
             print(f"loopback TLS; target={rate} events/s; received={len(delays)}/{count}")
             print(f"clipboard handoff feature: {'enabled (fake clipboard)' if clipboard else 'disabled'}")
+            print(f"motion diagnostics: {'enabled' if diagnostics else 'disabled'}")
             print("enqueue-to-receive latency (ms):", summary(delays))
             print("receive intervals (ms):", summary(intervals))
             print(f"distinct receive bursts (>1ms apart): {bursts / span:.1f}/s")
@@ -101,10 +110,11 @@ def main():
     parser.add_argument("--rate", type=int, default=240)
     parser.add_argument("--samples", type=int, default=480)
     parser.add_argument("--clipboard", action="store_true", help="Measure the clipboard-enabled path using a fake clipboard")
+    parser.add_argument("--diagnostics", action="store_true", help="Measure with negotiated motion timing enabled")
     args = parser.parse_args()
     if not 1 <= args.rate <= 1000 or not 10 <= args.samples <= 10000:
         parser.error("rate must be 1..1000; samples must be 10..10000")
-    run(args.rate, args.samples, args.clipboard)
+    run(args.rate, args.samples, args.clipboard, args.diagnostics)
 
 
 if __name__ == "__main__":

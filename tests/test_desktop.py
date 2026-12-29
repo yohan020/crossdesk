@@ -447,3 +447,27 @@ def test_helper_start_timeout_cancels_job_and_keeps_original_app_open(desktop, t
     wait_for(app, lambda: manager.install_job is None)
     assert not app.closing and not manager.busy and terminated == [True]
     assert (job / "cancel").exists()
+
+
+def test_motion_diagnostics_reach_copyable_log_with_old_source(desktop, monkeypatch):
+    import time
+    app = desktop[0]()
+    host, router, pairing_file = desktop[1], desktop[2], desktop[4]
+    connect(app, host, pairing_file)
+    router.local_move(1919, 540)
+    wait_for(app, lambda: app.sink.active)
+    position = app.sink.output.position
+    def slow_position(point):
+        time.sleep(.03)
+        position(point)
+    monkeypatch.setattr(app.sink.output, "position", slow_position)
+    router.delta(5, 0)
+    wait_for(app, lambda: bool(app.motion_diagnostics.samples.get("apply")))
+    assert app.motion_diagnostics.samples["apply"][0] >= 25
+    copied = []
+    monkeypatch.setattr(app.root, "clipboard_clear", lambda: None)
+    monkeypatch.setattr(app.root, "clipboard_append", copied.append)
+    app.copy_log()
+    assert copied and copied[0].startswith("CrossDesk ")
+    assert "커서 적용 호출" in copied[0] and "수신 적용 대기" in copied[0]
+    assert "motion_time" not in copied[0] and "dx" not in copied[0]

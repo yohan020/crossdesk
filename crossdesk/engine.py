@@ -10,7 +10,8 @@ from .input_settings import MAX_SENSITIVITY, MAX_SCROLL_SPEED, valid_multiplier
 
 
 class SourceRouter:
-    def __init__(self, screen, output, status, follow_keyboard=True, clock=time.monotonic, emit=None):
+    def __init__(self, screen, output, status, follow_keyboard=True, clock=time.monotonic, emit=None,
+                 diagnostics=None):
         self.screen, self.output, self.status = screen, output, status
         self.follow_keyboard, self.clock = follow_keyboard, clock
         self.host = None
@@ -22,6 +23,7 @@ class SourceRouter:
         self.stopped = False
         self.emit = emit or (lambda channel, message: channel.send(message))
         self.handoff_id = 0
+        self.diagnostics = diagnostics
 
     def mouse_remote(self):
         return self.active is not None
@@ -40,6 +42,8 @@ class SourceRouter:
                 return
             fraction = self.screen.fraction(side, x, y)
             self.active, self.channel = side, channel
+            if self.diagnostics:
+                self.diagnostics.boundary()
             self.handoff_id = self.handoff_id % (2**53 - 1) + 1
             # Native relative input remains available at the screen boundary.
             # Suppress the transition event and leave the visible cursor parked.
@@ -57,11 +61,18 @@ class SourceRouter:
             self.return_local()
 
     def delta(self, dx, dy):
+        captured = time.monotonic()
         with self.lock:
             if self.active and (dx or dy):
+                if self.diagnostics:
+                    self.diagnostics.gap("capture_gap", captured)
+                    self.diagnostics.sample("capture_lock", time.monotonic() - captured)
                 # A large device jump cannot generate an invalid protocol frame.
-                self._send({"type": "move", "dx": max(-10000, min(10000, dx)),
-                            "dy": max(-10000, min(10000, dy))})
+                message = {"type": "move", "dx": max(-10000, min(10000, dx)),
+                           "dy": max(-10000, min(10000, dy))}
+                if getattr(self.channel, "motion_timing", False):
+                    message["motion_time"] = captured
+                self._send(message)
 
     def button(self, button, down):
         with self.lock:

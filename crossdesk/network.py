@@ -63,7 +63,7 @@ def connection_error(error, stage):
 
 
 class Channel:
-    def __init__(self, sock, allowed, on_message, on_close):
+    def __init__(self, sock, allowed, on_message, on_close, diagnostics=None):
         self.sock = sock
         self.allowed = allowed
         self.on_message = on_message
@@ -75,6 +75,9 @@ class Channel:
         self.overflow_lock = threading.Lock()
         self.thread = None
         self.clipboard_enabled = False
+        self.diagnostics = diagnostics
+        self.motion_timing = False
+        self.probe_sent = None
         # Selectable notification: enqueueing input wakes the socket owner
         # immediately. Timed polling can round 5 ms up to ~15.6 ms on Windows.
         self.wake_reader, self.wake_writer = socket.socketpair()
@@ -103,18 +106,31 @@ class Channel:
         self.wake_writer.close()
 
     def _fill_outgoing(self, outgoing):
+        moves = False
         for _ in range(64):
             try:
-                outgoing.extend(protocol.encode(self.queue.get_nowait()))
+                item = self.queue.get_nowait()
             except queue.Empty:
                 break
+            if self.diagnostics:
+                message, queued = item
+                if message["type"] == "move":
+                    self.diagnostics.sample("send_queue", time.monotonic() - queued)
+            else:
+                message = item
+            moves |= message["type"] == "move"
+            outgoing.extend(protocol.encode(message))
+        return moves
 
     def send(self, message):
         try:
             with self.close_lock:
                 if self.closed.is_set():
                     return False
-                self.queue.put_nowait(message)
+                now = time.monotonic()
+                self.queue.put_nowait((message, now) if self.diagnostics else message)
+                if self.diagnostics and message["type"] == "move" and "motion_time" in message:
+                    self.diagnostics.sample("prequeue", now - message["motion_time"])
             self._wake()
             return True
         except queue.Full:
@@ -130,6 +146,8 @@ class Channel:
         # calling SSL shutdown/close concurrently with recv can crash on Windows.
         incoming = bytearray()
         outgoing = bytearray()
+        flush_started = None
+        last_probe = time.monotonic()
         last_received = last_sent = time.monotonic()
         try:
             self.sock.setblocking(False)
@@ -138,7 +156,12 @@ class Channel:
                 if now - last_received > 3:
                     raise TimeoutError("Peer heartbeat timed out")
                 if not outgoing:
-                    self._fill_outgoing(outgoing)
+                    if self._fill_outgoing(outgoing):
+                        flush_started = time.monotonic()
+                    if (self.motion_timing and now - last_probe >= .5
+                            and (self.probe_sent is None or now - self.probe_sent > 3)):
+                        self.probe_sent = last_probe = now
+                        outgoing.extend(protocol.encode({"type": "ping", "probe": now}))
                     if not outgoing and now - last_sent >= 0.5:
                         outgoing.extend(protocol.encode({"type": "ping"}))
                 timeout = min(0.5, max(0, 3 - (now - last_received)))
@@ -156,12 +179,17 @@ class Channel:
                     if self.closed.is_set():
                         break
                     if not outgoing:
-                        self._fill_outgoing(outgoing)
+                        if self._fill_outgoing(outgoing):
+                            flush_started = time.monotonic()
                 if outgoing and (writable or notified):
                     try:
                         count = self.sock.send(outgoing)
                         del outgoing[:count]
                         last_sent = time.monotonic()
+                        if not outgoing and flush_started is not None:
+                            if self.diagnostics:
+                                self.diagnostics.sample("flush", last_sent - flush_started)
+                            flush_started = None
                     except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
                         pass
                 if self.sock in readable or self.sock.pending():
@@ -189,8 +217,25 @@ class Channel:
                     del incoming[:size + 4]
                     last_received = time.monotonic()
                     if message["type"] == "ping":
-                        self.send({"type": "pong"})
+                        reply = {"type": "pong"}
+                        if self.motion_timing and "probe" in message:
+                            reply["probe"] = message["probe"]
+                        self.send(reply)
+                    elif message["type"] == "pong":
+                        if (self.diagnostics and self.probe_sent is not None
+                                and message.get("probe") == self.probe_sent):
+                            self.diagnostics.sample("rtt", time.monotonic() - self.probe_sent)
+                            self.probe_sent = None
                     elif message["type"] != "pong":
+                        if self.diagnostics:
+                            if message["type"] in ("enter", "leave", "return"):
+                                self.diagnostics.boundary()
+                            elif message["type"] == "move":
+                                now = time.monotonic()
+                                self.diagnostics.received(now, message.get("motion_time")
+                                                          if self.motion_timing else None)
+                                # Local-only timestamp, always overwrite peer-supplied data.
+                                message["_motion_received"] = now
                         self.on_message(message)
         except (OSError, EOFError, ValueError):
             self.close("Connection lost or invalid message")
@@ -222,7 +267,7 @@ class Channel:
 
 class Host:
     def __init__(self, directory, token, port, platform, on_join, on_message, on_leave, status,
-                 clipboard_enabled=False):
+                 clipboard_enabled=False, diagnostics=None):
         self.context = server_context(directory)
         self.token, self.port, self.platform = token, port, platform
         self.on_join, self.on_message, self.on_leave, self.status = on_join, on_message, on_leave, status
@@ -232,6 +277,7 @@ class Host:
         self.slots = threading.BoundedSemaphore(8)
         self.listener = None
         self.clipboard_enabled = clipboard_enabled
+        self.diagnostics = diagnostics
 
     def start(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -273,8 +319,9 @@ class Host:
             side, name = hello["side"], hello["name"]
             channel = Channel(sock, CLIENT_MESSAGES,
                               lambda msg: self.on_message(side, channel, msg),
-                              lambda reason: self._disconnected(side, channel, reason))
+                              lambda reason: self._disconnected(side, channel, reason), self.diagnostics)
             channel.clipboard_enabled = self.clipboard_enabled and hello.get("clipboard", False)
+            channel.motion_timing = self.diagnostics is not None and hello.get("motion_timing", False)
             with self.lock:
                 if self.stopped.is_set() or side in self.peers:
                     reason = "host_stopping" if self.stopped.is_set() else "side_in_use"
@@ -283,6 +330,7 @@ class Host:
                 protocol.send(sock, {"type": "welcome", "version": protocol.VERSION,
                                      "platform": self.platform,
                                      "clipboard": channel.clipboard_enabled,
+                                     "motion_timing": channel.motion_timing,
                                      "name": socket.gethostname()[:64] or "CrossDesk"})
                 self.peers[side] = channel
                 self.on_join(side, name)
@@ -329,7 +377,7 @@ class Host:
 
 class Client:
     def __init__(self, address, port, pairing, side, name, on_ready, on_message, on_close, status,
-                 clipboard_enabled=False):
+                 clipboard_enabled=False, diagnostics=None):
         self.address, self.port, self.pairing = address, port, pairing
         self.peer_name = address
         self.side, self.name = side, name
@@ -340,6 +388,7 @@ class Client:
         self.connecting_socket = None
         self.context = client_context(pairing)
         self.clipboard_enabled = clipboard_enabled
+        self.diagnostics = diagnostics
 
     def start(self):
         threading.Thread(target=self._connect, daemon=True, name="crossdesk-connect").start()
@@ -360,6 +409,7 @@ class Client:
                 protocol.send(sock, {"type": "hello", "version": protocol.VERSION,
                                      "token": self.pairing["token"], "side": self.side,
                                      "clipboard": self.clipboard_enabled,
+                                     "motion_timing": self.diagnostics is not None,
                                      "name": self.name})
                 welcome = protocol.validate(protocol.receive(sock), {"welcome", "reject"})
                 if welcome["type"] == "reject":
@@ -368,8 +418,9 @@ class Client:
                 if self.stopped.is_set():
                     sock.close()
                     return
-                channel = Channel(sock, HOST_MESSAGES, self.on_message, self.on_close)
+                channel = Channel(sock, HOST_MESSAGES, self.on_message, self.on_close, self.diagnostics)
                 channel.clipboard_enabled = self.clipboard_enabled and welcome.get("clipboard", False)
+                channel.motion_timing = self.diagnostics is not None and welcome.get("motion_timing", False)
                 self.channel = channel
                 self.on_ready(welcome["platform"])
                 channel.start()

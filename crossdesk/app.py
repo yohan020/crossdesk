@@ -18,6 +18,7 @@ from .clipboard import make_clipboard
 from .clipboard_bridge import ClipboardBridge
 from .engine import ReceiverSink, SourceRouter
 from .input_settings import MAX_SENSITIVITY, MAX_SCROLL_SPEED, normalise_multiplier
+from .motion_diagnostics import MotionDiagnostics
 from .native import NativeCapture, NativeOutput, check_permissions, prepare_platform, primary_screen
 from .network import Client, Host
 from .presentation import status_summary
@@ -35,9 +36,10 @@ class App:
     def __init__(self, root, directory, enable_tray=True, allow_autoconnect=True):
         self.root, self.directory = root, Path(directory)
         self.events, self.commands = queue.Queue(maxsize=200), queue.SimpleQueue()
-        self.history = deque(maxlen=80)
+        self.history = deque(maxlen=400)
         self.host = self.client = self.capture = self.router = self.sink = None
         self.clipboard_bridge = None
+        self.motion_diagnostics = None
         self.running = self.closing = self.connection_ready = False
         self.tray = None
         self.generation = 0
@@ -370,8 +372,12 @@ class App:
         self.log_button.configure(text="진단 기록 닫기" if self.log_visible else "진단 기록 보기")
 
     def copy_log(self):
+        if self.motion_diagnostics:
+            summary = self.motion_diagnostics.report(force=True)
+            if summary:
+                self._record_log(summary)
         self.root.clipboard_clear()
-        self.root.clipboard_append("\n".join(self.history))
+        self.root.clipboard_append(f"CrossDesk {__version__} · {sys.platform}\n" + "\n".join(self.history))
 
     def status(self, text):
         self.post("status", text)
@@ -591,6 +597,9 @@ class App:
             generation = self.generation
             post = lambda kind, value: self._post_for(generation, kind, value)
             status = lambda text: post("status", text)
+            diagnostics = MotionDiagnostics("송신" if self.mode.get() == "source" else "수신")
+            self.motion_diagnostics = diagnostics
+            post("diagnostic", "성능 진단 시작 · 5초 간격 요약 · 키/좌표/복사한 내용은 기록하지 않습니다.")
             bridge = None
             if self.share_clipboard.get():
                 try:
@@ -602,7 +611,7 @@ class App:
             self.connection_ready = False
             if self.mode.get() == "source":
                 own = identity(self.directory)
-                self.router = SourceRouter(screen, output, status, self.follow.get())
+                self.router = SourceRouter(screen, output, status, self.follow.get(), diagnostics=diagnostics)
                 r = self.router
                 if bridge:
                     r.emit = lambda ch, msg: bridge.send(ch, msg, guard=(
@@ -618,7 +627,7 @@ class App:
                     post("leave", side)
                 self.host = Host(self.directory, own["token"], port, sys.platform,
                                  lambda side, name: post("join", (side, name)), receive_source, left, status,
-                                 clipboard_enabled=bridge is not None)
+                                 clipboard_enabled=bridge is not None, diagnostics=diagnostics)
                 r.host = self.host
                 self.capture = NativeCapture(r.local_move, r.delta, r.button, r.scroll, r.key,
                                              r.mouse_remote, r.keyboard_remote)
@@ -640,21 +649,30 @@ class App:
                 self.sink = ReceiverSink(screen, output, send_receiver, status, self.swap.get(),
                                          sensitivity=self.sensitivity.get(), scroll_speed=self.scroll_speed.get())
                 sink = self.sink
+                def apply_receiver(message):
+                    if message["type"] != "move":
+                        return sink.message(message)
+                    started = time.monotonic()
+                    diagnostics.sample("apply_queue", started - message["_motion_received"])
+                    try:
+                        return sink.message(message)
+                    finally:
+                        diagnostics.sample("apply", time.monotonic() - started)
                 def receive_receiver(message):
                     client = holder["client"]
                     channel = client.channel
                     if bridge:
-                        bridge.receive(channel, message, sink.message, guard=lambda: (
+                        bridge.receive(channel, message, apply_receiver, guard=lambda: (
                             not sink.stopped and sink.connected and client.channel is channel))
                     else:
-                        sink.message(message)
+                        apply_receiver(message)
                 def ready(platform):
                     sink.ready(platform)
                     name = configuration["name"] or holder["client"].peer_name
                     post("connected", ({**configuration, "name": name}, pairing))
                 self.client = Client(configuration["address"], port, pairing, configuration["side"],
                                      socket.gethostname()[:64], ready, receive_receiver, sink.disconnected, status,
-                                     clipboard_enabled=bridge is not None)
+                                     clipboard_enabled=bridge is not None, diagnostics=diagnostics)
                 holder["client"] = self.client
                 self.capture = NativeCapture(lambda *_: None, lambda *_: None, lambda *_: None,
                                              lambda *_: None, self._receiver_key, lambda: False,
@@ -674,6 +692,11 @@ class App:
             self._update_pairing_display()
 
     def stop(self):
+        if self.motion_diagnostics:
+            summary = self.motion_diagnostics.report(force=True)
+            if summary:
+                self._record_log(summary)
+            self.motion_diagnostics = None
         if self.router:
             self.router.stop()
         if self.sink:
@@ -699,6 +722,10 @@ class App:
     def _watchdog(self):
         if self.closing:
             return
+        if self.motion_diagnostics:
+            summary = self.motion_diagnostics.report()
+            if summary:
+                self._record_log(summary)
         if self.running and self.capture and not self.capture.alive():
             reason = self.capture.failure_reason() if hasattr(self.capture, "failure_reason") else "입력 감지가 중단되어 공유를 종료했습니다. 권한을 확인한 뒤 다시 시작하세요."
             self.stop()
