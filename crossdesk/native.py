@@ -52,18 +52,24 @@ def check_permissions():
 class NativeOutput:
     def __init__(self):
         self.platform = sys.platform
-        from pynput import mouse
-        self.mouse_module, self.mouse = mouse, mouse.Controller()
         if sys.platform == "darwin":
             from .quartz_keyboard import QuartzKeyboardOutput
+            from .quartz_mouse import QuartzMouseOutput
+            self.mouse = QuartzMouseOutput()
             self.keyboard = QuartzKeyboardOutput()
         else:
+            from pynput import mouse
+            self.mouse_module, self.mouse = mouse, mouse.Controller()
             from pynput import keyboard
             self.keyboard_module, self.keyboard = keyboard, keyboard.Controller()
         self.scroll_x = self.scroll_y = 0.0
+        self.navigation_pressed = set()
 
     def position(self, point):
-        self.mouse.position = point
+        if self.platform == "darwin":
+            self.mouse.position(point)
+        else:
+            self.mouse.position = point
 
     def key(self, name, down):
         if sys.platform == "darwin":
@@ -82,6 +88,18 @@ class NativeOutput:
         return True
 
     def button(self, name, down):
+        if self.platform == "darwin" and name in ("x1", "x2"):
+            # macOS pynput only exposes left/right/middle. Use native browser
+            # navigation instead of silently discarding the two side buttons.
+            if down and name not in self.navigation_pressed:
+                self.reset_clicks()
+                self.keyboard.navigate(name)
+                self.navigation_pressed.add(name)
+            elif not down:
+                self.navigation_pressed.discard(name)
+            return True
+        if self.platform == "darwin":
+            return self.mouse.button(name, down)
         value = getattr(self.mouse_module.Button, name, None)
         if value is None:
             return False
@@ -116,6 +134,10 @@ class NativeOutput:
 
     def reset_scroll(self):
         self.scroll_x = self.scroll_y = 0.0
+
+    def reset_clicks(self):
+        if self.platform == "darwin" and getattr(self, "mouse", None) is not None:
+            self.mouse.reset_clicks()
 
 
 class NativeCapture:
@@ -190,7 +212,9 @@ class NativeCapture:
                 self.on_delta(dx, dy)
 
     def _win_mouse(self, msg, data):
-        if data.flags & 1:  # Ignore synthetic pointer updates from our Controller.
+        # Mouse software can generate horizontal-wheel/X-button events. Accept those narrow
+        # categories; keep injected movement and ordinary clicks out of capture.
+        if data.flags & 1 and msg not in (0x020E, 0x020B, 0x020C):
             return False
         remote = self.mouse_remote()
         if msg == 0x0200:  # WM_MOUSEMOVE
@@ -209,7 +233,17 @@ class NativeCapture:
         return False
 
     def _win_keyboard(self, msg, data):
-        if data.flags & 0x10:
+        # Some mouse drivers emit browser navigation keys instead of X buttons.
+        # Normalize to the existing mouse-button messages, even when the user
+        # has chosen to keep normal keyboard input on the source computer.
+        browser_button = {0xA6: "x1", 0xA7: "x2"}.get(data.vkCode)
+        if data.flags & 0x10 and browser_button is None:
+            return False
+        if browser_button:
+            remote = self.mouse_remote()
+            self.on_button(browser_button, msg in (0x0100, 0x0104))
+            if remote or self.mouse_remote():
+                self.keyboard_listener.suppress_event()
             return False
         remote = self.keyboard_remote()
         code = data.vkCode

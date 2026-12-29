@@ -93,6 +93,17 @@ class QuartzKeyboardOutput:
         flags = quartz.CGEventSourceFlagsState(quartz.kCGEventSourceStateHIDSystemState)
         self.caps_lock = bool(flags & quartz.kCGEventFlagMaskAlphaShift)
 
+    def _flags(self):
+        q = self.q
+        flags = q.kCGEventFlagMaskAlphaShift if self.caps_lock else 0
+        for prefix, flag in (("shift", q.kCGEventFlagMaskShift),
+                             ("ctrl", q.kCGEventFlagMaskControl),
+                             ("alt", q.kCGEventFlagMaskAlternate),
+                             ("cmd", q.kCGEventFlagMaskCommand)):
+            if self.pressed & {f"{prefix}_l", f"{prefix}_r"}:
+                flags |= flag
+        return flags
+
     def key(self, name, down):
         if name not in MAC_KEYS:
             return False
@@ -103,14 +114,28 @@ class QuartzKeyboardOutput:
         if name == "caps_lock" and down and name not in self.pressed:
             self.caps_lock = not self.caps_lock
         (self.pressed.add if down else self.pressed.discard)(name)
-        flags = q.kCGEventFlagMaskAlphaShift if self.caps_lock else 0
-        for prefix, flag in (("shift", q.kCGEventFlagMaskShift),
-                             ("ctrl", q.kCGEventFlagMaskControl),
-                             ("alt", q.kCGEventFlagMaskAlternate),
-                             ("cmd", q.kCGEventFlagMaskCommand)):
-            if self.pressed & {f"{prefix}_l", f"{prefix}_r"}:
-                flags |= flag
-        q.CGEventSetFlags(event, flags)
+        q.CGEventSetFlags(event, self._flags())
         q.CGEventSetIntegerValueField(event, q.kCGEventSourceUnixProcessID, os.getpid())
         q.CGEventPost(q.kCGHIDEventTap, event)
+        return True
+
+    def navigate(self, button):
+        """Back/forward with Cmd+[ / Cmd+], leaving held modifiers unchanged."""
+        code = {"x1": MAC_KEYS["["], "x2": MAC_KEYS["]"]}.get(button)
+        if code is None:
+            return False
+        q = self.q
+        # Snapshot the combined native state, including receiver-local modifiers.
+        restore_flags = q.CGEventSourceFlagsState(q.kCGEventSourceStateHIDSystemState) | self._flags()
+        command_flags = (restore_flags & q.kCGEventFlagMaskAlphaShift) | q.kCGEventFlagMaskCommand
+        events = [q.CGEventCreateKeyboardEvent(None, code, down) for down in (True, False)]
+        if any(event is None for event in events):
+            raise RuntimeError("macOS 뒤로/앞으로 가기 이벤트를 만들 수 없습니다.")
+        for event, flags in zip(events, (command_flags, restore_flags)):
+            q.CGEventSetFlags(event, flags)
+            q.CGEventSetIntegerValueField(event, q.kCGEventSourceUnixProcessID, os.getpid())
+        try:
+            q.CGEventPost(q.kCGHIDEventTap, events[0])
+        finally:
+            q.CGEventPost(q.kCGHIDEventTap, events[1])
         return True

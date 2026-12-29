@@ -3,6 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import argparse
+import re
 import tkinter as tk
 
 from crossdesk.app import App
@@ -16,7 +17,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--empty", action="store_true")
     parser.add_argument("--mac-size", action="store_true", help="Preview the larger Mac window size; host fonts stay unchanged")
+    parser.add_argument("--size", help="Explicit preview size, e.g. 1040x740")
     args = parser.parse_args()
+    if args.size and not re.fullmatch(r"[1-9]\d{2,3}x[1-9]\d{2,3}", args.size):
+        parser.error("--size must be WIDTHxHEIGHT")
     prepare_platform()
     with TemporaryDirectory() as temporary:
         directory = Path(temporary)
@@ -35,6 +39,8 @@ def main():
         app = App(root, directory, enable_tray=False, allow_autoconnect=False)
         if args.mac_size:
             configure_window_size(root, platform_name="darwin")
+        if args.size:
+            root.geometry(args.size + "+20+20")
         root.title("CrossDesk · UI 확인 · 입력 공유 꺼짐")
         root.after(600000, app.close)
         try:

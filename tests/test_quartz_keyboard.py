@@ -190,12 +190,61 @@ def test_mac_receiver_capture_never_constructs_pynput_keyboard(monkeypatch):
 
 
 def test_mac_output_never_constructs_pynput_keyboard_controller(monkeypatch):
+    import crossdesk.quartz_mouse as mouse_module
     q = QuartzDouble()
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setitem(sys.modules, "Quartz", q)
     monkeypatch.setitem(sys.modules, "pynput", SimpleNamespace(
         mouse=SimpleNamespace(Controller=lambda: object())))
+    monkeypatch.setattr(mouse_module, "QuartzMouseOutput", lambda: object())
     output = NativeOutput()
     assert isinstance(output.keyboard, QuartzKeyboardOutput)
     assert output.key("a", True)
     assert q.posts[-1]["code"] == 0
+
+
+@pytest.mark.parametrize("button,code", [("x1", 33), ("x2", 30)])
+@pytest.mark.parametrize("physical_shift", [False, True])
+def test_navigation_uses_command_brackets_and_restores_local_and_remote_modifiers(button, code, physical_shift):
+    q = QuartzDouble()
+    output = QuartzKeyboardOutput(quartz=q)
+    output.key("ctrl_l", True)
+    held = set(output.pressed)
+    q.CGEventSourceFlagsState = lambda _: q.kCGEventFlagMaskShift if physical_shift else 0
+    q.posts.clear()
+    assert output.navigate(button)
+    assert [(event["code"], event["down"]) for event in q.posts] == [(code, True), (code, False)]
+    assert q.posts[0]["flags"] == q.kCGEventFlagMaskCommand
+    expected = q.kCGEventFlagMaskControl | (q.kCGEventFlagMaskShift if physical_shift else 0)
+    assert q.posts[1]["flags"] == expected and output.pressed == held
+    assert all(event[q.kCGEventSourceUnixProcessID] == os.getpid() for event in q.posts)
+
+
+def test_navigation_creates_key_up_before_posting_anything():
+    q = QuartzDouble()
+    output = QuartzKeyboardOutput(quartz=q)
+    create = q.CGEventCreateKeyboardEvent
+    q.CGEventCreateKeyboardEvent = lambda source, code, down: create(source, code, down) if down else None
+    with pytest.raises(RuntimeError, match="이벤트"):
+        output.navigate("x1")
+    assert not q.posts and not output.pressed
+
+
+def test_navigation_attempts_key_up_if_key_down_posting_fails():
+    q = QuartzDouble()
+    output = QuartzKeyboardOutput(quartz=q)
+    def post(tap, event):
+        q.posts.append(event)
+        if event["down"]:
+            raise OSError("Posting failed")
+    q.CGEventPost = post
+    with pytest.raises(OSError, match="Posting failed"):
+        output.navigate("x2")
+    assert [event["down"] for event in q.posts] == [True, False]
+    assert not output.pressed
+
+
+def test_unknown_navigation_button_does_not_inject_a_key():
+    q = QuartzDouble()
+    output = QuartzKeyboardOutput(quartz=q)
+    assert not output.navigate("left") and not q.posts

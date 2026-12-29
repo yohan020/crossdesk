@@ -82,3 +82,38 @@ def test_native_keys_and_numpad_enter():
     assert native_key(0, "darwin") == "a"
     assert native_key(13, "win32", extended=True) == "num_enter"
     assert native_key(55, "darwin") == "cmd_l"
+
+
+@pytest.mark.parametrize("text", ["", "한글\n😀", "\x01" * protocol.MAX_CLIPBOARD_BYTES])
+def test_clipboard_handoff_frame_bounds_and_unicode(text):
+    value = {"type": "enter", "side": "left", "fraction": .5,
+             "handoff_id": 1, "clipboard_text": text}
+    assert protocol.validate(value, {"enter"}) == value
+    encoded = protocol.encode(value)
+    assert protocol.receive(MemorySocket(encoded, chunk=65536), protocol.MAX_FRAME) == value
+    if len(encoded) > protocol.MAX_INPUT_FRAME + 4:
+        # Unauthenticated handshakes keep their original small bound.
+        with pytest.raises(protocol.ProtocolError):
+            protocol.receive(MemorySocket(encoded))
+
+
+@pytest.mark.parametrize("changes", [
+    {"clipboard_text": "x" * (protocol.MAX_CLIPBOARD_BYTES + 1)},
+    {"clipboard_text": "\ud800"}, {"clipboard_text": "null\0byte"},
+    {"clipboard_text": 123}, {"handoff_id": None}, {"handoff_id": True},
+    {"handoff_id": 0}, {"handoff_id": 2**53}, {"handoff_id": 1.5},
+    {"type": "move", "dx": 1, "dy": 1},
+])
+def test_invalid_clipboard_messages_are_rejected(changes):
+    value = {"type": "return", "fraction": .5, "handoff_id": 1, "clipboard_text": "text", **changes}
+    with pytest.raises(protocol.ProtocolError):
+        protocol.validate(value, {value["type"]})
+
+
+def test_clipboard_capability_requires_explicit_boolean():
+    value = {"type": "welcome", "version": 1, "platform": "darwin"}
+    for capability in (True, False):
+        protocol.validate({**value, "clipboard": capability}, {"welcome"})
+    for capability in (1, "true", None):
+        with pytest.raises(protocol.ProtocolError):
+            protocol.validate({**value, "clipboard": capability}, {"welcome"})

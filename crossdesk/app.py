@@ -14,8 +14,12 @@ from tkinter import filedialog
 from . import __version__
 from .addresses import local_addresses
 from .branding import apply_app_icon
+from .clipboard import make_clipboard
+from .clipboard_bridge import ClipboardBridge
 from .engine import ReceiverSink, SourceRouter
 from .input_settings import MAX_SENSITIVITY, MAX_SCROLL_SPEED, normalise_multiplier
+from .motion_diagnostics import MotionDiagnostics
+from .ping_ui import PingUI
 from .native import NativeCapture, NativeOutput, check_permissions, prepare_platform, primary_screen
 from .network import Client, Host
 from .presentation import status_summary
@@ -23,6 +27,7 @@ from .profiles import ProfileStore, valid_address, write_json
 from .security import export_pairing, identity, load_pairing
 from .tray import create_tray
 from .views import COLORS, build, draw_workspace_map
+from .update_ui import UpdateUI
 
 SIDE_LABELS = {"left": "왼쪽", "right": "오른쪽", "top": "위쪽", "bottom": "아래쪽"}
 DEFAULT_PORT = 24890
@@ -32,8 +37,10 @@ class App:
     def __init__(self, root, directory, enable_tray=True, allow_autoconnect=True):
         self.root, self.directory = root, Path(directory)
         self.events, self.commands = queue.Queue(maxsize=200), queue.SimpleQueue()
-        self.history = deque(maxlen=80)
+        self.history = deque(maxlen=400)
         self.host = self.client = self.capture = self.router = self.sink = None
+        self.clipboard_bridge = None
+        self.motion_diagnostics = None
         self.running = self.closing = self.connection_ready = False
         self.tray = None
         self.generation = 0
@@ -56,6 +63,7 @@ class App:
         self.profile_name = tk.StringVar(value=self.settings.get("name", ""))
         self.local_address = tk.StringVar()
         self.follow = tk.BooleanVar(value=bool(self.settings.get("follow", True)))
+        self.share_clipboard = tk.BooleanVar(value=self.settings.get("share_clipboard", True) is True)
         self.swap = tk.BooleanVar(value=bool(self.settings.get("swap", True)))
         self.sensitivity = tk.DoubleVar(value=normalise_multiplier(self.settings.get("sensitivity", 1.0), MAX_SENSITIVITY))
         self.scroll_speed = tk.DoubleVar(value=normalise_multiplier(self.settings.get("scroll_speed", 1.0), MAX_SCROLL_SPEED))
@@ -74,6 +82,8 @@ class App:
             self._fill_profile(selected)
         self.addresses, self.log_visible = [], False
         self._build()
+        self.ping_ui = PingUI(self)
+        self.updates = UpdateUI(self, auto_check=enable_tray and allow_autoconnect)
         try:
             icon_warning = apply_app_icon(self.root)
             if icon_warning:
@@ -102,6 +112,9 @@ class App:
     def _build(self):
         build(self)
 
+    def check_updates(self):
+        self.updates.check()
+
     def _load_settings(self):
         try:
             path = self.directory / "settings.json"
@@ -124,6 +137,7 @@ class App:
         value = {"schema_version": 2, "mode": self.mode.get(), "address": self.address.get().strip(),
                  "port": port, "source_port": source_port, "side": self._side(), "name": self.profile_name.get().strip(),
                  "pairing_path": self.pairing_path.get(), "follow": self.follow.get(),
+                 "share_clipboard": self.share_clipboard.get(),
                  "swap": self.swap.get(), "auto_connect": self.auto_connect.get(),
                  "sensitivity": self.sensitivity.get(), "scroll_speed": self.scroll_speed.get(),
                  "last_profile_id": self.selected_profile_id}
@@ -360,8 +374,12 @@ class App:
         self.log_button.configure(text="진단 기록 닫기" if self.log_visible else "진단 기록 보기")
 
     def copy_log(self):
+        if self.motion_diagnostics:
+            summary = self.motion_diagnostics.report(force=True)
+            if summary:
+                self._record_log(summary)
         self.root.clipboard_clear()
-        self.root.clipboard_append("\n".join(self.history))
+        self.root.clipboard_append(f"CrossDesk {__version__} · {sys.platform}\n" + "\n".join(self.history))
 
     def status(self, text):
         self.post("status", text)
@@ -404,9 +422,13 @@ class App:
                 self.peer_names[side] = name
                 self._draw_layout()
                 self._show_status(f"{SIDE_LABELS[side]} 연결됨 · {name}")
+                channel = self.host.get(side) if self.host else None
+                self._clipboard_connection_log(bool(channel and channel.clipboard_enabled))
             elif kind == "leave":
                 self.peer_names.pop(value, None)
                 self._draw_layout()
+            elif kind == "diagnostic":
+                self._record_log(value)
             else:
                 self._show_status(value)
         self._drain_job = self.root.after(100, self._drain)
@@ -425,10 +447,24 @@ class App:
             warning = "연결됐지만 최근 기록을 저장할 수 없습니다. 폴더의 쓰기 권한을 확인하세요."
         self._sync_action_labels()
         self._show_status(warning or f"{configuration['name']}에 연결됨 · 화면 경계로 마우스를 이동하세요.")
+        channel = self.client.channel if self.client else None
+        self._clipboard_connection_log(bool(channel and channel.clipboard_enabled))
+
+    def _clipboard_connection_log(self, enabled):
+        self._record_log("클립보드 · 텍스트 공유 연결 준비 완료" if enabled else
+                         "클립보드 · 텍스트 공유 꺼짐: 양쪽 앱의 ‘복사한 텍스트도 함께 이동’을 확인하세요.")
+
+    def _record_log(self, text):
+        self.history.append(f"{time.strftime('%H:%M:%S')}  {text}")
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.insert("end", "\n".join(self.history))
+        self.log.see("end")
+        self.log.configure(state="disabled")
 
     def _show_status(self, text):
         self.status_text.set(text)
-        self.history.append(f"{time.strftime('%H:%M:%S')}  {text}")
+        self._record_log(text)
         tone, title, detail = status_summary(text, self.running, self.mode.get(), len(self.peer_names))
         if self.running and self.mode.get() == "receiver":
             if tone in ("connecting", "error") or "끊겨" in text:
@@ -442,11 +478,6 @@ class App:
         self.state_badge.configure(text="●  " + label, text_color=color,
                                    fg_color="#EAF7F2" if tone == "connected" else COLORS["selected"])
         self.status_heading.configure(text_color=color)
-        self.log.configure(state="normal")
-        self.log.delete("1.0", "end")
-        self.log.insert("end", "\n".join(self.history))
-        self.log.see("end")
-        self.log.configure(state="disabled")
         self._refresh_tray()
 
     def _start_tray(self):
@@ -529,7 +560,7 @@ class App:
         state = "disabled" if running else "normal"
         for widget in (self.start_button, self.export_button, self.address_entry, self.port_entry,
                        self.source_port_entry, self.name_entry, self.browse_button, self.follow_check,
-                       self.swap_check, *self.role_buttons, *self.direction_buttons):
+                       self.swap_check, self.clipboard_check, *self.role_buttons, *self.direction_buttons):
             widget.configure(state=state)
         self.pair_entry.configure(state="disabled" if running else "readonly")
         self.stop_button.configure(state="normal" if running else "disabled")
@@ -568,16 +599,39 @@ class App:
             generation = self.generation
             post = lambda kind, value: self._post_for(generation, kind, value)
             status = lambda text: post("status", text)
+            diagnostics = MotionDiagnostics("송신" if self.mode.get() == "source" else "수신")
+            self.motion_diagnostics = diagnostics
+            post("diagnostic", "성능 진단 시작 · 5초 간격 요약 · 키/좌표/복사한 내용은 기록하지 않습니다.")
+            timing = time.get_clock_info("perf_counter")
+            post("diagnostic", f"성능 시계 · {timing.implementation} · 해상도 {timing.resolution * 1000:.6f}ms")
+            bridge = None
+            if self.share_clipboard.get():
+                try:
+                    bridge = ClipboardBridge(make_clipboard(self.root.winfo_id()), status,
+                                             diagnostic=lambda text: post("diagnostic", text))
+                    self.clipboard_bridge = bridge
+                except Exception:
+                    status("클립보드 · 텍스트 이동을 시작하지 못했습니다. 입력 공유는 계속 사용할 수 있습니다.")
             self.connection_ready = False
             if self.mode.get() == "source":
                 own = identity(self.directory)
-                self.router = SourceRouter(screen, output, status, self.follow.get())
+                self.router = SourceRouter(screen, output, status, self.follow.get(), diagnostics=diagnostics)
                 r = self.router
+                if bridge:
+                    r.emit = lambda ch, msg: bridge.send(ch, msg, guard=(
+                        lambda: r.owns(r.active, ch, msg)) if msg["type"] == "enter" else lambda: not r.stopped)
+                def receive_source(side, channel, message):
+                    if bridge:
+                        bridge.receive(channel, message, lambda msg: r.message(side, channel, msg),
+                                       guard=lambda: r.owns(side, channel, message))
+                    else:
+                        r.message(side, channel, message)
                 def left(side, reason):
                     r.disconnected(side, reason)
                     post("leave", side)
                 self.host = Host(self.directory, own["token"], port, sys.platform,
-                                 lambda side, name: post("join", (side, name)), r.message, left, status)
+                                 lambda side, name: post("join", (side, name)), receive_source, left, status,
+                                 clipboard_enabled=bridge is not None, diagnostics=diagnostics)
                 r.host = self.host
                 self.capture = NativeCapture(r.local_move, r.delta, r.button, r.scroll, r.key,
                                              r.mouse_remote, r.keyboard_remote)
@@ -589,15 +643,40 @@ class App:
                                  "port": port, "side": self._side(), "swap": self.swap.get(),
                                  "sensitivity": self.sensitivity.get(), "scroll_speed": self.scroll_speed.get(),
                                  "pairing_path": self.pairing_path.get()}
-                self.sink = ReceiverSink(screen, output, lambda msg: holder["client"].send(msg), status, self.swap.get(),
+                def send_receiver(message):
+                    client = holder["client"]
+                    channel = client.channel
+                    if bridge:
+                        return bridge.send(channel, message, guard=lambda: (
+                            not sink.stopped and sink.connected and client.channel is channel))
+                    return client.send(message)
+                self.sink = ReceiverSink(screen, output, send_receiver, status, self.swap.get(),
                                          sensitivity=self.sensitivity.get(), scroll_speed=self.scroll_speed.get())
                 sink = self.sink
+                def apply_receiver(message):
+                    if message["type"] != "move":
+                        return sink.message(message)
+                    started = time.perf_counter()
+                    diagnostics.sample("apply_queue", started - message["_motion_received"])
+                    try:
+                        return sink.message(message)
+                    finally:
+                        diagnostics.sample("apply", time.perf_counter() - started)
+                def receive_receiver(message):
+                    client = holder["client"]
+                    channel = client.channel
+                    if bridge:
+                        bridge.receive(channel, message, apply_receiver, guard=lambda: (
+                            not sink.stopped and sink.connected and client.channel is channel))
+                    else:
+                        apply_receiver(message)
                 def ready(platform):
                     sink.ready(platform)
                     name = configuration["name"] or holder["client"].peer_name
                     post("connected", ({**configuration, "name": name}, pairing))
                 self.client = Client(configuration["address"], port, pairing, configuration["side"],
-                                     socket.gethostname()[:64], ready, sink.message, sink.disconnected, status)
+                                     socket.gethostname()[:64], ready, receive_receiver, sink.disconnected, status,
+                                     clipboard_enabled=bridge is not None, diagnostics=diagnostics)
                 holder["client"] = self.client
                 self.capture = NativeCapture(lambda *_: None, lambda *_: None, lambda *_: None,
                                              lambda *_: None, self._receiver_key, lambda: False,
@@ -617,10 +696,20 @@ class App:
             self._update_pairing_display()
 
     def stop(self):
+        if hasattr(self, "ping_ui"):
+            self.ping_ui.cancel.set()
+        if self.motion_diagnostics:
+            summary = self.motion_diagnostics.report(force=True)
+            if summary:
+                self._record_log(summary)
+            self.motion_diagnostics = None
         if self.router:
             self.router.stop()
         if self.sink:
             self.sink.stop()
+        if self.clipboard_bridge:
+            self.clipboard_bridge.stop()
+            self.clipboard_bridge = None
         if self.capture:
             self.capture.stop()
         if self.host:
@@ -639,6 +728,10 @@ class App:
     def _watchdog(self):
         if self.closing:
             return
+        if self.motion_diagnostics:
+            summary = self.motion_diagnostics.report()
+            if summary:
+                self._record_log(summary)
         if self.running and self.capture and not self.capture.alive():
             reason = self.capture.failure_reason() if hasattr(self.capture, "failure_reason") else "입력 감지가 중단되어 공유를 종료했습니다. 권한을 확인한 뒤 다시 시작하세요."
             self.stop()
@@ -651,6 +744,10 @@ class App:
         if self.closing:
             return
         self.closing = True
+        if hasattr(self, "updates"):
+            self.updates.close()
+        if hasattr(self, "ping_ui"):
+            self.ping_ui.close()
         for name in ("_drain_job", "_watch_job", "_auto_job", "_tuning_job"):
             job = getattr(self, name, None)
             if job:
@@ -673,13 +770,25 @@ class App:
 
 
 def main():
+    from .update_core import redirect_if_needed
+    redirect_if_needed()  # Also support the installed 'crossdesk' GUI entry point.
     parser = argparse.ArgumentParser(description="CrossDesk: Windows/macOS LAN input sharing")
     parser.add_argument("--data-dir", type=Path, default=Path.cwd() / ".crossdesk")
     parser.add_argument("--smoke-test", action="store_true", help="Open and close idle UI without input hooks or auto-connect")
+    parser.add_argument("--no-update-redirect", action="store_true", help="Run this source tree instead of a downloaded runtime")
+    parser.add_argument("--update-health", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--resume-sharing", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     prepare_platform()
     root = tk.Tk()
     app = App(root, args.data_dir, enable_tray=not args.smoke_test, allow_autoconnect=not args.smoke_test)
+    if args.update_health:
+        health = args.update_health.resolve()
+        jobs = args.data_dir.resolve() / "updates" / "jobs"
+        if health.parent.parent == jobs and health.name == "health.json":
+            root.after(300, lambda: write_json(health, {"version": __version__}))
+    if args.resume_sharing and not args.smoke_test:
+        root.after(800, app.start)
     if args.smoke_test:
         root.update()
         print(f"CrossDesk {__version__}: idle UI OK; screen={primary_screen()}")

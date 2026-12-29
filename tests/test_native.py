@@ -117,7 +117,7 @@ def test_raw_motion_crosses_screen_and_returns_without_moving_source_during_owne
 def test_windows_injected_events_do_not_feed_back():
     value, calls, _ = capture(remote=True)
     assert value._win_mouse(0x200, SimpleNamespace(flags=1)) is False
-    assert value._win_keyboard(0x100, SimpleNamespace(flags=0x10)) is False
+    assert value._win_keyboard(0x100, SimpleNamespace(flags=0x10, vkCode=65)) is False
     assert not calls
 
 
@@ -237,3 +237,80 @@ def test_mac_missing_permissions_request_user_consent_and_refuse_start(monkeypat
     with pytest.raises(RuntimeError, match="macOS"):
         check_permissions()
     assert requests == ["accessibility", "input-monitoring"]
+
+
+@pytest.mark.parametrize("injected", [0, 1])
+@pytest.mark.parametrize("delta", [-30, 120])
+def test_windows_thumb_wheel_routes_signed_fractional_horizontal_input(injected, delta):
+    value, calls, _ = capture(remote=True)
+    data = SimpleNamespace(flags=injected, mouseData=(delta & 0xFFFF) << 16)
+    with pytest.raises(Suppressed):
+        value._win_mouse(0x020E, data)
+    assert calls == [("scroll", delta / 120, 0)]
+
+
+def test_vertical_wheel_keeps_existing_filter_and_vertical_axis():
+    value, calls, _ = capture(remote=True)
+    assert value._win_mouse(0x020A, SimpleNamespace(flags=1, mouseData=120 << 16)) is False
+    assert not calls
+    with pytest.raises(Suppressed):
+        value._win_mouse(0x020A, SimpleNamespace(flags=0, mouseData=120 << 16))
+    assert calls == [("scroll", 0, 1)]
+
+
+@pytest.mark.parametrize("injected", [0, 1])
+@pytest.mark.parametrize("number,name", [(1, "x1"), (2, "x2")])
+def test_windows_side_buttons_include_driver_generated_down_and_up(injected, number, name):
+    value, calls, _ = capture(remote=True)
+    for message in (0x020B, 0x020C):
+        with pytest.raises(Suppressed):
+            value._win_mouse(message, SimpleNamespace(flags=injected, mouseData=number << 16))
+    assert calls == [("button", name, True), ("button", name, False)]
+
+
+@pytest.mark.parametrize("follow_keyboard", [True, False])
+@pytest.mark.parametrize("code,name", [(0xA6, "x1"), (0xA7, "x2")])
+def test_driver_browser_keys_follow_mouse_even_when_keyboard_stays_local(follow_keyboard, code, name):
+    value, calls, _ = capture(remote=True)
+    value.keyboard_remote = lambda: follow_keyboard
+    for message in (0x0100, 0x0101):
+        with pytest.raises(Suppressed):
+            value._win_keyboard(message, SimpleNamespace(flags=0x10, vkCode=code))
+    assert calls == [("button", name, True), ("button", name, False)]
+
+
+@pytest.mark.parametrize("code,name", [(0xA6, "x1"), (0xA7, "x2")])
+def test_local_driver_browser_keys_are_not_suppressed(code, name):
+    value, calls, _ = capture()
+    assert value._win_keyboard(0x0100, SimpleNamespace(flags=0x10, vkCode=code)) is False
+    assert value._win_keyboard(0x0101, SimpleNamespace(flags=0x10, vkCode=code)) is False
+    assert calls == [("button", name, True), ("button", name, False)]
+
+
+@pytest.mark.parametrize("name", ["x1", "x2"])
+def test_mac_side_button_navigates_once_per_press_without_a_pynput_extended_button(name):
+    output = NativeOutput.__new__(NativeOutput)
+    output.platform = "darwin"
+    output.navigation_pressed = set()
+    calls = []
+    output.keyboard = SimpleNamespace(navigate=calls.append)
+    output.mouse_module = SimpleNamespace(Button=SimpleNamespace())
+    assert output.button(name, True)
+    assert output.button(name, True)
+    assert calls == [name]
+    assert output.button(name, False)
+    assert output.button(name, True)
+    assert calls == [name, name]
+    assert output.button(name, False) and not output.navigation_pressed
+
+
+def test_windows_extended_buttons_keep_native_mouse_behavior():
+    output = NativeOutput.__new__(NativeOutput)
+    output.platform = "win32"
+    output.mouse_module = SimpleNamespace(Button=SimpleNamespace(x1=4, x2=5))
+    calls = []
+    output.mouse = SimpleNamespace(press=lambda button: calls.append((button, True)),
+                                   release=lambda button: calls.append((button, False)))
+    for name in ("x1", "x2"):
+        assert output.button(name, True) and output.button(name, False)
+    assert calls == [(4, True), (4, False), (5, True), (5, False)]
